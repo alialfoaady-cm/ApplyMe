@@ -166,7 +166,8 @@ SCHOOL_GENERIC = {"university", "college", "institute", "state", "school", "comm
 
 def is_school_q(q):
     return bool(q) and bool(SCHOOL_Q_RE.search(norm(q.get("label", "")))) and \
-        not re.search(r"\b(high school|degree|field|major|gpa)\b", norm(q.get("label", "")))
+        not re.search(r"\b(high school|degree|field|major|gpa)\b", norm(q.get("label", ""))) and \
+        not is_yes_no(q.get("options")) and not MULTI_EDU_RE.search(norm(q.get("label", "")))
 
 
 SCHOOL_OK_EXTRA = SCHOOL_FILLER | {"university", "campus"}  # words an option may have beyond the key words
@@ -212,28 +213,125 @@ def school_pick(value, options):
 
 def school_searches(value):
     """What to type into a school search, in order (stops at the first that shows a match). For
-    'University of Michigan-Riverton': 'University of Michigan Riverton', 'University of Michigan - Riverton',
-    'Michigan Riverton', 'UM Riverton', 'UM-Riverton', then the slow build 'University', 'University of',
-    'University of Michigan', and finally 'Riverton' alone."""
+    'University of Michigan-Riverton': 'University of Michigan Riverton', 'Riverton', 'Michigan', 'UM Riverton'."""
     name, campus = _school_name_parts(value)
-    key = [w for w in name.split() if w.lower() not in SCHOOL_FILLER | SCHOOL_GENERIC]
-    out = []
+    key = " ".join(w for w in name.split() if w.lower() not in SCHOOL_FILLER | SCHOOL_GENERIC)
     if campus:
-        out += [f"{name} {campus}", f"{name} - {campus}", " ".join(key + [campus])]
+        out = [f"{name} {campus}", campus, key]
         if len(_initials(name)) >= 2:
-            out += [f"{_initials(name)} {campus}", f"{_initials(name)}-{campus}"]
+            out.append(f"{_initials(name)} {campus}")
     else:
-        out += [name, " ".join(key)]
-    words = name.split()
-    out += [" ".join(words[:i]) for i in range(1, len(words) + 1)]  # the slow build
-    if campus:
-        out.append(campus)
+        out = [name, key]
     seen, res = set(), []
     for s in out:
         if s.strip() and s.lower() not in seen:
             seen.add(s.lower())
             res.append(s)
     return res
+
+
+FOS_Q_RE = re.compile(r"\b(field of study|fields of study|major|area of study|discipline|concentration)\b")
+FOS_SEARCHES = ["Computer Science", "Computer and Information Science", "Computer Information Systems",
+                "Information Systems", "Information Technology", "Computer Engineering", "Software Engineering"]
+FOS_ACCEPT = ["Computer Science", "Computer and Information Science", "Computer Information Systems",
+              "Computer Information Science", "Information Systems", "Information Technology", "Software Engineering",
+              "Computer Engineering"]
+FOS_FILLER = {"and", "of", "the", "in", "for"}
+
+
+DEGREE_ACCEPT = ["Bachelor of Science", "B.S.", "BS", "Bachelor's Degree", "Bachelor's", "Bachelor of Arts and Sciences",
+                 "Bachelor"]
+DEGREE_NEVER = re.compile(r"\b(master|masters|associate|associates|doctor|doctorate|phd|ph d|certificate|"
+                          r"certification|high school|ged|mba|diploma)\b")
+DEGREE_Q_RE = re.compile(r"\bdegree\b")
+
+
+def is_degree_q(q):
+    """'Degree' (which degree you're earning), not 'Degree status', 'more than one degree?' or a Yes/No question."""
+    L = norm((q or {}).get("label", ""))
+    return bool(DEGREE_Q_RE.search(L)) and not re.search(r"\b(status|actual|expected|highest|level|completed)\b", L) \
+        and not MULTI_EDU_RE.search(L) and not is_yes_no((q or {}).get("options"))
+
+
+def degree_lists(p):
+    """Accepted degree names in your preference order, from profile.yaml education.degree_accept."""
+    e = (p or {}).get("education") or {}
+    return list(e.get("degree_accept") or ([e["degree"]] if e.get("degree") else []) + DEGREE_ACCEPT)
+
+
+def _degree_key(s):
+    """'Bachelor's Degree' / 'Bachelors' / 'Bachelor' -> 'bachelor'; 'B.S.' / 'BS' -> 'bs';
+    'Bachelor of Science (B.S.)' -> 'bachelorofscience'."""
+    s = re.sub(r"\([^)]*\)", " ", str(s).lower())  # '(B.S.)' after the name
+    s = re.sub(r"\bdegree\b", " ", s)
+    s = re.sub(r"[^a-z]", "", s)
+    return re.sub(r"(?<=bachelor)s$", "", s)
+
+
+def degree_pick(options, accept=DEGREE_ACCEPT, major_accept=None):
+    """The first option, in your preference order, that IS one of the accepted degree names (spelling, plural,
+    apostrophe, 'Degree' and '(B.S.)' ignored), or 'Bachelor of Science in <your major / a close field>'.
+    Never Master's, Associate, Doctorate, Certificate, High School, GED, MBA or a 'Bachelor of' anything else."""
+    ok = [o for o in options if o and not DEGREE_NEVER.search(norm(o))]
+    for name in accept:
+        for o in ok:
+            if _degree_key(o) == _degree_key(name):
+                return o
+    for o in ok:  # "Bachelor of Science in Computer Science"
+        m = re.match(r"^\s*(bachelor of science|b\.?\s?s\.?)\s+in\s+(.+)$", o, re.I)
+        if m and field_of_study_pick([m.group(2)], major_accept or FOS_ACCEPT):
+            return o
+    return None
+
+
+def is_field_of_study_q(q):
+    return bool(q) and bool(FOS_Q_RE.search(norm(q.get("label", "")))) and not is_yes_no(q.get("options"))
+
+
+def field_of_study_lists(p):
+    """(searches, accepted names in preference order) from profile.yaml education, else the defaults."""
+    e = (p or {}).get("education") or {}
+    return (list(e.get("field_of_study_searches") or FOS_SEARCHES),
+            list(e.get("field_of_study_accept") or FOS_ACCEPT))
+
+
+def _fos_words(s):
+    """'Computer and Information Sciences' -> {'computer', 'information', 'science'} (plurals and 'and' ignored)."""
+    return {re.sub(r"(?<=[a-z]{4})s$", "", w) for w in norm(str(s).replace("&", " and ")).split() if w not in FOS_FILLER}
+
+
+def field_of_study_pick(options, accept=FOS_ACCEPT):
+    """The option that IS one of the accepted fields (same words in any order, plural or '&' allowed), the most
+    preferred first. Never an unrelated field (business, biology, nursing...): no partial or 'closest' matching."""
+    for name in accept:
+        want = _fos_words(name)
+        for o in options:
+            if want and _fos_words(o) == want:
+                return o
+    return None
+
+
+# "Have you attended more than one college?", "How many degrees/education entries do you have?" -> No / one.
+MULTI_EDU_RE = re.compile(r"\b(more than one|multiple|another|other|additional|second)\b.{0,40}"
+                          r"\b(college|university|universities|colleges|school|schools|degree|degrees|education)\b|"
+                          r"\bhow many\b.{0,40}\b(college|colleges|universit\w*|school|schools|degree|degrees|education)")
+
+
+def education_count_answer(q):
+    """You have ONE college (one education entry). Returns (value, exact) or None."""
+    L, opts = norm(q.get("label", "")), q.get("options") or []
+    if not MULTI_EDU_RE.search(L):
+        return None
+    if re.search(r"\bhow many\b", L):
+        if not opts:
+            return "1", True
+        for o in opts:
+            if norm(o) in ("1", "one", "1 one"):
+                return o, True
+        return None
+    if is_yes_no(opts) or not opts:
+        return _yes_no("No", opts) if opts else ("No", True)
+    return None
 
 
 def search_text(value):
@@ -343,6 +441,9 @@ def _profile_answer(q, p):
             return "United States", True  # typed into a search list; the US-only pick happens there
         o = us_option(opts, ["United States of America", "United States", loc.get("country") or ""])
         return (o, True) if o else None
+    multi = education_count_answer(q)  # one college only: "more than one college?" -> No, "how many?" -> 1
+    if multi:
+        return multi
     if (q["kind"] == "school" or has("school", "university", "college", "institution")) and \
             not has("year in school"):
         if has("high school"):
@@ -355,6 +456,11 @@ def _profile_answer(q, p):
         if opts:
             return pick_option(edu.get("graduation", ""), opts)
         return edu.get("graduation"), True
+    if is_degree_q(q):  # the degree you're earning: your accepted names only, never another degree type
+        if not opts:
+            return edu.get("degree"), True
+        o = degree_pick(opts, degree_lists(p), field_of_study_lists(p)[1])
+        return (o, norm(o) == norm(edu.get("degree") or "")) if o else None
     if has("degree", "level of education", "education level", "highest level"):
         return pick_option("Bachelor's", opts) if opts else (edu.get("degree"), True)
     if has("year in school", "class standing", "current year", "academic standing", "class year"):

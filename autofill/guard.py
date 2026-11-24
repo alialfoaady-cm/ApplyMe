@@ -6,6 +6,8 @@ Two kinds of clicks are allowed:
   option - picking an answer (a Yes/No button, a dropdown item): only the exact option text we chose
 Anything whose text matches DENIED is refused in both cases, whatever the button type.
 The autofill never presses Enter in a field (Enter can submit a form); it only fills, selects, ticks and uploads.
+The one exception is search_enter(): Enter inside a Workday dropdown's search box, to run that search, checked
+on the focused element right before the key press.
 """
 import re
 
@@ -41,6 +43,46 @@ def check(text, purpose, chosen=None):
             raise GuardError(f'refused to click "{text.strip()}" (not the chosen answer "{chosen}")')
     else:
         raise GuardError(f"unknown click purpose {purpose!r}")
+
+
+# Enter is allowed in exactly one place: the search box of a Workday dropdown/prompt (School or University,
+# Field of Study, How Did You Hear, Skills...), where Enter only runs the search. Checked on the FOCUSED element
+# right before the key press. Returns '' when allowed, else the reason.
+SEARCH_ENTER_JS = r"""
+(target) => {
+  const el = document.activeElement;
+  if (!el || el !== target) return 'the search box is not the focused element';
+  if (el.tagName !== 'INPUT') return 'the focused element is not a text box';
+  if (!['', 'text', 'search'].includes((el.getAttribute('type') || '').toLowerCase())) return 'not a search box';
+  const prompt = el.closest('[data-automation-id="multiselectInputContainer"], [data-uxi-widget-type="selectinput"], ' +
+                             '[role="listbox"], [data-automation-id="searchBox"]');
+  const searchy = el.getAttribute('data-automation-id') === 'searchBox' || el.getAttribute('role') === 'combobox' ||
+                  el.getAttribute('aria-haspopup') === 'listbox' || el.getAttribute('data-uxi-widget-type') === 'selectinput';
+  if (!prompt && !searchy) return 'not a dropdown search box';
+  const field = el.closest('[data-automation-id^="formField-"]') || el.parentElement;
+  const near = [...field.querySelectorAll('button, [role=button], input[type=submit]')]
+    .map(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim());
+  if (near.some(t => /\b(submit|send|finish|finalize|complete|confirm|done)\b/i.test(t))) return 'a submit-like button is in that field';
+  if (el.form && el.form.querySelector('[type=submit]')) return 'the box is inside a form with a submit button';
+  return '';
+}
+"""
+
+
+def check_search_enter(locator):
+    """Raise GuardError unless the focused element is this dropdown search box."""
+    try:
+        reason = locator.evaluate(SEARCH_ENTER_JS, timeout=5000)
+    except Exception:
+        reason = "could not check the focused element"
+    if reason:
+        raise GuardError(f"refused to press Enter ({reason})")
+
+
+def search_enter(page, locator):
+    """Press Enter to run a dropdown's search, only after check_search_enter passes."""
+    check_search_enter(locator)
+    page.keyboard.press("Enter")
 
 
 def element_text(locator):

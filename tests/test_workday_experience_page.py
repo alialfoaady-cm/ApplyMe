@@ -53,6 +53,34 @@ class FakeMyExperience(unittest.TestCase):
         self.assertEqual((S["firstYearAttended-Month"], S["firstYearAttended-Year"]), ("09", "2024"))
         self.assertEqual((S["lastYearAttended-Month"], S["lastYearAttended-Year"]), ("05", "2028"))
 
+    def test_gm_style_page_one_education_entry_and_field_of_study(self):
+        entries = copy.deepcopy(ENTRIES)
+        entries["education"].append({"school": "Example High School", "degree": "Diploma", "field_of_study": "",
+                                     "start": "", "end": ""})  # high school on the resume: never added
+        answers, notes, review, T, pills, pauses, out, asked, (S, T2) = run(
+            FAKE + "#gm", entries=entries, profile=PROFILE, read_js="[window.SAVED || {}, window.T]")
+        self.assertTrue(review, notes)
+        self.assertEqual(asked, [])
+        self.assertEqual(T2["adds"], {})  # Add was never clicked: one education entry, no high school
+        # From / To from profile.yaml (year-only boxes), checked after typing
+        self.assertEqual((S["firstYearAttended-Year"], S["lastYearAttended-Year"]), ("2024", "2028"))
+        self.assertEqual(S["school-pills"], "University of Michigan - Riverton")
+        # Field of Study: only shows results after Enter; only "Computer and Information Sciences" is close
+        self.assertEqual(S["fieldOfStudy-pills"], "Computer and Information Sciences")
+        searched = T2["searched"]["fieldOfStudy"]
+        self.assertEqual(searched, engine.FOS_SEARCHES[:len(searched)])  # in your order, from an empty box each time
+        self.assertEqual(searched[0], "Computer Science")
+        a = next(a for a in answers if a["label"].endswith("Field of Study"))
+        self.assertTrue(a["guess"])
+        self.assertIn("close match", a["note"])  # listed in the double-check box
+        # Degree: no "Bachelor of Science" in this list, so the next name on your list: "Bachelor's Degree"
+        self.assertEqual(S["degree"], "Bachelor's Degree")
+        d = next(a for a in answers if a["label"].endswith("Degree"))
+        self.assertTrue(d["guess"])
+        # "more than one college?" -> No; "how many?" -> 1
+        self.assertEqual((S["moreColleges"], S["howManyColleges"]), ("No", "1"))
+        self.assertNotIn("Computer and Information Sciences", out)  # values are never printed
+
     def test_date_box_that_never_takes_typing_is_left_within_10_seconds(self):
         t0 = time.time()
         answers, notes, review, T, pills, pauses, out, asked = run(
@@ -84,6 +112,52 @@ class SchoolMatch(unittest.TestCase):
         self.assertEqual(workday.parse_date("09/2024"), (9, 2024))
         self.assertEqual(workday.parse_date("2028"), (None, 2028))
         self.assertIsNone(workday.parse_date("13/2024") and workday.parse_date("13/2024")[0])
+
+
+class FieldOfStudyAndCollegeCount(unittest.TestCase):
+    def test_field_of_study_only_close_fields_in_order(self):
+        pick = engine.field_of_study_pick
+        self.assertEqual(pick(["Business", "Computer and Information Sciences"]), "Computer and Information Sciences")
+        self.assertEqual(pick(["Information Technology", "Computer Science"]), "Computer Science")  # preferred first
+        self.assertEqual(pick(["Computer & Information Science"]), "Computer & Information Science")
+        self.assertEqual(pick(["Information Systems", "Software Engineering"]), "Information Systems")
+        for bad in (["Business Administration"], ["Biology"], ["Nursing"], ["Computer Science Education"],
+                    ["Data Science"], ["Science"], ["Computer Graphics Art"]):
+            self.assertIsNone(pick(bad), bad)
+
+    def test_degree_in_your_order_never_another_degree(self):
+        pick = engine.degree_pick
+        self.assertEqual(pick(["Bachelor's Degree", "Bachelor of Science (B.S.)"]), "Bachelor of Science (B.S.)")
+        self.assertEqual(pick(["Master's Degree", "B.S.", "Bachelors"]), "B.S.")
+        self.assertEqual(pick(["Associate", "Bachelors Degree"]), "Bachelors Degree")
+        self.assertEqual(pick(["Bachelor of Arts", "Bachelor"]), "Bachelor")
+        self.assertEqual(pick(["Bachelor of Arts and Sciences"]), "Bachelor of Arts and Sciences")
+        self.assertEqual(pick(["Bachelor of Science in Computer Science"]), "Bachelor of Science in Computer Science")
+        for bad in ("Master of Science", "Master's Degree", "Associate of Science", "Associate's Degree", "Doctorate",
+                    "PhD", "Certificate", "High School Diploma", "GED", "MBA", "Bachelor of Arts",
+                    "Bachelor of Fine Arts", "Bachelor of Engineering", "Bachelor of Science in Nursing",
+                    "Bachelor of Business Administration"):
+            self.assertIsNone(pick([bad]), bad)
+        q = lambda label, opts=(): {"label": label, "options": list(opts), "kind": "select"}
+        self.assertTrue(engine.is_degree_q(q("Degree")))
+        for label in ("Degree Status", "Highest level of education", "Do you have more than one degree?"):
+            self.assertFalse(engine.is_degree_q(q(label)), label)
+        self.assertFalse(engine.is_degree_q(q("Do you have a degree?", ["Yes", "No"])))
+        self.assertEqual(engine.profile_answer(q("Degree", ["Associate", "Bachelor's Degree", "Master's"]), PROFILE)[0],
+                         "Bachelor's Degree")
+
+    def test_one_college(self):
+        q = lambda label, opts=(): {"label": label, "options": list(opts), "kind": "select" if opts else "text"}
+        self.assertEqual(engine.education_count_answer(q("Have you attended more than one college?", ["Yes", "No"]))[0], "No")
+        self.assertEqual(engine.education_count_answer(q("Do you have an additional degree?", ["Yes", "No"]))[0], "No")
+        self.assertEqual(engine.education_count_answer(q("How many colleges have you attended?", ["1", "2", "3+"]))[0], "1")
+        self.assertEqual(engine.education_count_answer(q("How many education entries?"))[0], "1")
+        self.assertIsNone(engine.education_count_answer(q("School or University")))
+        self.assertIsNone(engine.education_count_answer(q("How did you hear about us?", ["Job Board", "Other"])))
+        self.assertFalse(engine.is_school_q(q("Have you attended more than one college?", ["Yes", "No"])))
+        entries = {"education": [{"school": "Example High School"}, {"school": "University of Michigan - Riverton"},
+                                 {"school": "Henry Ford College"}]}
+        self.assertEqual(workday.one_education(entries, PROFILE), [{"school": "University of Michigan - Riverton"}])
 
 
 class TypedAnswers(unittest.TestCase):

@@ -2,7 +2,11 @@
 <!-- A fake Workday "My Experience" page. Work experience has month/year date boxes; education has year-only boxes,
      "To (Actual or Expected)", a separate Actual/Expected list, a school search list (several Michigan campuses) and
      a GPA box that must stay empty. Like real Workday, a "display" layer sits on top of every date input, so a plain
-     click on the input is blocked. Add #hang to the URL: the education "To" year box never accepts typing. -->
+     click on the input is blocked. Add #hang to the URL: the education "To" year box never accepts typing.
+     #gm: like GM's page: entries are not wrapped in numbered containers, each section has its own Add button
+     (education must never get a second entry), School and Field of Study only show results after Enter, Field of
+     Study only lists "Computer and Information Sciences" among unrelated fields, From/To are optional, and two
+     questions ask whether you attended more than one college. -->
 <html><head><meta charset="utf-8"><style>
   body { font: 14px sans-serif; } [data-automation-id^="formField-"] { margin: 6px 0; }
   [role=listbox] { border: 1px solid #888; background: #fff; } [role=option] { padding: 2px 6px; cursor: pointer; }
@@ -14,7 +18,7 @@
 <div id="page"></div>
 <button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
 <script>
-const T = window.T = {focus: {}, picks: {}};
+const T = window.T = {focus: {}, picks: {}, searched: {}, adds: {}};
 const bump = (o, k) => o[k] = (o[k] || 0) + 1;
 let list = null;
 function closeList() { if (list) { list.remove(); list = null; } }
@@ -40,29 +44,48 @@ const select = (aid, label, opts, req = true) => {
     b.onclick = () => showList(b, opts, v => { bump(T.picks, aid); b.textContent = v; closeList(); }); });
   return field(aid, label, `<button id="${aid}" aria-haspopup="listbox">Select One</button>`, req);
 };
+const gm = location.hash.includes('gm');  // #gm: like GM's page (see the note at the top)
+const words = s => s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 const combo = (aid, label, all, req = true) => {
   setTimeout(() => { const i = document.getElementById(aid), pills = document.getElementById(aid + '-pills');
-    i.addEventListener('input', () => { const q = i.value.toLowerCase();
-      showList(i, all.filter(x => x.toLowerCase().includes(q)), v => { bump(T.picks, aid);
-        pills.innerHTML = `<div data-automation-id="selectedItem">${v}</div>`; i.value = ''; closeList(); }); }); });
+    const run = () => { const q = words(i.value); (T.searched[aid] = T.searched[aid] || []).push(i.value);
+      showList(i, all.filter(x => gm ? q.every(w => words(x).some(n => n.startsWith(w))) : x.toLowerCase().includes(i.value.toLowerCase())),
+        v => { bump(T.picks, aid); pills.innerHTML = `<div data-automation-id="selectedItem">${v}</div>`; i.value = ''; closeList(); }); };
+    if (gm) i.addEventListener('keydown', e => { if (e.key === 'Enter') setTimeout(run, 300); });  // results only after Enter
+    else i.addEventListener('input', run); });
   return field(aid, label, `<div data-automation-id="multiselectInputContainer"><input id="${aid}" data-automation-id="searchBox"></div><div id="${aid}-pills"></div>`, req);
 };
 const eduMonth = location.hash.includes('edumonth');  // #edumonth: education boxes need a month too
-document.getElementById('page').innerHTML =
-  '<h3>Work Experience</h3><div data-automation-id="workExperience-1">' +
-    text('jobTitle', 'Job Title', true) + text('companyName', 'Company', true) + text('location', 'Location', false) +
+const work = text('jobTitle', 'Job Title', true) + text('companyName', 'Company', true) + text('location', 'Location', false) +
     field('currentlyWorkHere', 'I currently work here', '<input type="checkbox" id="cwh"><label for="cwh">I currently work here</label>', false) +
     date('startDate', 'From', true) + date('endDate', 'To', true) +
-    field('roleDescription', 'Role Description', '<textarea id="roleDescription"></textarea>', false) +
-  '</div><h3>Education</h3><div data-automation-id="education-1">' +
-    combo('schoolItem', 'School or University', ['University of Michigan', 'University of Michigan - Flint',
+    field('roleDescription', 'Role Description', '<textarea id="roleDescription"></textarea>', false);
+const edu = gm
+  ? combo('school', 'School or University', ['University of Michigan', 'University of Michigan - Flint',
+          'University of Michigan - Riverton', 'Henry Ford College', 'Riverton High School']) +
+    select('degree', 'Degree', ['High School Diploma', 'GED', "Associate's Degree", 'Bachelor of Arts', 'Bachelor of Fine Arts',
+          'Bachelor of Science in Nursing', "Bachelor's Degree", "Master's Degree", 'MBA', 'Doctorate', 'Certificate']) +
+    combo('fieldOfStudy', 'Field of Study', ['Business Administration', 'Biology', 'Nursing', 'Computer Science Education',
+          'Computer and Information Sciences']) +
+    text('gradeAverage', 'Overall Result (GPA)', false) +
+    date('firstYearAttended', 'From', false, false) + date('lastYearAttended', 'To (Actual or Expected)', false, false)
+  : combo('schoolItem', 'School or University', ['University of Michigan', 'University of Michigan - Flint',
           'University of Michigan - Riverton', 'Henry Ford College', 'Riverton High School']) +
     select('degree', 'Degree', ["Associate's Degree", 'Bachelor of Arts', 'Bachelor of Science', "Master's Degree"]) +
     combo('fieldOfStudy', 'Field of Study', ['Computer Engineering', 'Computer Science', 'Data Science'], false) +
     text('gradeAverage', 'Overall Result (GPA)', false) +
     date('firstYearAttended', 'From', eduMonth, true) + date('lastYearAttended', 'To (Actual or Expected)', eduMonth, true) +
-    select('degreeStatus', 'Is this date Actual or Expected?', ['Actual', 'Expected'], false) +
-  '</div>';
+    select('degreeStatus', 'Is this date Actual or Expected?', ['Actual', 'Expected'], false);
+const addBtn = name => `<button class="add" data-section="${name}">Add</button>`;
+document.getElementById('page').innerHTML = gm
+  ? // GM: no numbered containers around entries; each section has a heading and its own Add button
+    '<section aria-label="Work Experience"><h3>Work Experience</h3><div>' + work + '</div>' + addBtn('work') + '</section>' +
+    '<section aria-label="Education"><h3>Education</h3><div>' + edu + '</div>' + addBtn('education') + '</section>' +
+    select('moreColleges', 'Have you attended more than one college or university?', ['Yes', 'No']) +
+    select('howManyColleges', 'How many colleges or universities have you attended?', ['1', '2', '3 or more'])
+  : '<h3>Work Experience</h3><div data-automation-id="workExperience-1">' + work +
+    '</div><h3>Education</h3><div data-automation-id="education-1">' + edu + '</div>';
+for (const b of document.querySelectorAll('button.add')) b.onclick = () => bump(T.adds, b.dataset.section);
 // The display layer covers the input (a plain click on the input is blocked); clicking it focuses the input.
 for (const d of document.querySelectorAll('[data-for]')) {
   const i = document.getElementById(d.dataset.for);
@@ -79,7 +102,7 @@ for (const id of ['jobTitle', 'companyName', 'gradeAverage'])
 document.getElementById('next').onclick = () => {
   const S = window.SAVED = {};  // what was entered, kept for the test after the page changes
   for (const i of document.querySelectorAll('#page input:not([type=checkbox]), #page textarea')) S[i.id] = i.value;
-  for (const b of document.querySelectorAll('#page button')) S[b.id] = b.textContent;
+  for (const b of document.querySelectorAll('#page button[id]')) S[b.id] = b.textContent;
   for (const p of document.querySelectorAll('[id$="-pills"]')) S[p.id] = p.textContent;
   S.cwh = document.getElementById('cwh').checked;
   for (const e of document.querySelectorAll('[data-automation-id="errorMessage"]')) e.remove();

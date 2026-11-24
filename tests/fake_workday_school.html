@@ -1,12 +1,13 @@
 <!doctype html>
 <!-- A fake Workday "School or University" search. Like the real one: the list refreshes a moment after typing,
-     matches from the START of the school name (so "Riverton" alone finds nothing), shows 15 options and loads
+     shows names that contain every typed word ("Riverton" alone also finds Riverton High School), shows 15 options and loads
      10 more when scrolled. Modes (URL hash):
        (none)     names like "University of Michigan - Riverton", with Ann Arbor / Flint / Riverton High School nearby
        #inverted  the school is listed as "Michigan, University of - Riverton"
        #umd       the school is listed only as "UM-Riverton"
        #scroll    the search ignores what's typed; the school is about 35th in a long list (needs scrolling)
-       #missing   like #scroll but the school isn't in the 1000-school list at all -->
+       #missing   like #scroll but the school isn't in the 1000-school list at all
+       add 'enter-' in front (e.g. #enter, #enter-missing): results appear only after Enter, like GM's box -->
 <html><head><meta charset="utf-8"><style>
   [role=listbox] { border: 1px solid #888; max-height: 200px; overflow-y: auto; width: 420px; }
   [role=option] { height: 20px; line-height: 20px; padding: 0 6px; cursor: pointer; white-space: nowrap; }
@@ -19,8 +20,13 @@
 </div>
 <button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
 <script>
-const T = window.T = {scrolls: 0, rendered: 0, picks: 0, searches: 0};
-const mode = location.hash.slice(1);
+const T = window.T = {scrolls: 0, rendered: 0, picks: 0, searches: 0, enters: 0, searched: []};
+const flags = location.hash.slice(1).split('-');
+const enterOnly = flags.includes('enter');   // #enter: like GM, the box searches ONLY when Enter is pressed
+const stuck = flags.includes('stuck');     // #enter-stuck: the box can't be emptied (the old text comes straight back)
+const creep = flags.includes('creep');     // #enter-creep: after clearing, the old search text comes back when typing starts
+const mode = flags.filter(f => !['enter', 'stuck', 'creep'].includes(f))[0] || '';
+let lastQuery = '', armed = false;
 const near = ['Riverton High School', 'Henry Ford College - Riverton, Michigan', 'University of Michigan',
   'University of Michigan - Ann Arbor', 'University of Michigan - Flint', 'Michigan State University',
   'Michigan Technological University', 'Wayne State University', 'UM Health-Sparrow School of Nursing'];
@@ -46,15 +52,29 @@ function draw() {
   T.rendered = Math.max(T.rendered, shown);
 }
 function more() { if (shown < results.length) { shown += 10; const top = list.scrollTop; draw(); list.scrollTop = top; } }
-inp.addEventListener('input', () => {
-  clearTimeout(timer);
-  timer = setTimeout(() => {   // the list refreshes a moment after typing stops
-    T.searches++;
-    const q = inp.value.toLowerCase();
-    if (!q) { if (list) { list.remove(); list = null; } return; }
-    results = (mode === 'scroll' || mode === 'missing') ? all : all.filter(x => x.toLowerCase().startsWith(q));
-    shown = 15; draw();
-  }, 400);
+function search() {
+  T.searches++;
+  T.searched.push(inp.value);   // exactly what was in the box when the search ran
+  const q = inp.value.toLowerCase();
+  lastQuery = q;
+  if (!q) { if (list) { list.remove(); list = null; } return; }
+  const words = q.split(/[^a-z0-9]+/).filter(Boolean);   // every typed word must appear in the name
+  results = (mode === 'scroll' || mode === 'missing') ? all
+          : all.filter(x => { const n = x.toLowerCase().split(/[^a-z0-9]+/); return words.every(w => n.includes(w)); });
+  if (list) { list.remove(); list = null; }   // a new search shows a fresh list, scrolled to the top
+  shown = 15; draw();
+}
+inp.addEventListener('input', () => {   // normal mode: the list refreshes a moment after typing stops
+  if (inp.value === '' && stuck && lastQuery) { inp.value = lastQuery; return; }
+  if (inp.value === '') armed = creep && !!lastQuery;
+  if (enterOnly) return;
+  clearTimeout(timer); timer = setTimeout(search, 400);
+});
+inp.addEventListener('keydown', e => {  // #enter mode: typing alone shows nothing; Enter runs the search
+  if (armed && e.key.length === 1) { armed = false; inp.value = lastQuery.slice(3); }  // like GM: 'versity of ...Uni'
+  if (e.key !== 'Enter') return;
+  T.enters++;
+  if (enterOnly) { clearTimeout(timer); timer = setTimeout(search, 400); }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && list) { list.remove(); list = null; } });
 document.getElementById('next').onclick = () => {

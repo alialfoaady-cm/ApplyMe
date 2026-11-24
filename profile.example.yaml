@@ -24,6 +24,17 @@ education:
   start: September 2024       # education From date (forms that take only a year get 2024)
   end: May 2028            # education To date (year-only boxes get 2028)
   end_status: Expected     # "(Actual or Expected)" -> Expected
+  # Degree list: the first option that clearly matches one of these, in this order. Never Master's, Associate,
+  # Doctorate, Certificate, High School, GED, MBA or a "Bachelor of" anything other than Science.
+  degree_accept: ["Bachelor of Science", "B.S.", "BS", "Bachelor's Degree", "Bachelor's",
+                  "Bachelor of Arts and Sciences", "Bachelor"]
+  # Field of Study / Major search box: searched in this order (stops at the first clear match)...
+  field_of_study_searches: [Computer Science, Computer and Information Science, Computer Information Systems,
+                            Information Systems, Information Technology, Computer Engineering, Software Engineering]
+  # ...and only these are accepted (most preferred first; plurals like "Sciences" are fine). Never anything else.
+  field_of_study_accept: [Computer Science, Computer and Information Science, Computer Information Systems,
+                          Computer Information Science, Information Systems, Information Technology,
+                          Software Engineering, Computer Engineering]
   current_year: Sophomore
   gpa: NEVER_ENTER       # GPA is never entered or stored; the tool pauses if a form requires it
 availability:

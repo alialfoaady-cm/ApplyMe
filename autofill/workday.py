@@ -73,9 +73,23 @@ READ_JS = r"""
   const out = [], seen = {};
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  // Which resume section a field belongs to. Some sites wrap entries in numbered containers ("education-1");
+  // others (GM) don't, so the field's own id and the section heading above it are used too.
+  const AID_SECTION = {school: 'education', degree: 'education', fieldOfStudy: 'education', firstYearAttended: 'education',
+    lastYearAttended: 'education', gradeAverage: 'education', jobTitle: 'workExperience', companyName: 'workExperience',
+    roleDescription: 'workExperience', currentlyWorkHere: 'workExperience', startDate: 'workExperience', endDate: 'workExperience'};
   const sectionOf = e => {
     const c = e.closest('[data-automation-id^="workExperience-"], [data-automation-id^="education-"], [data-automation-id^="language-"], [data-automation-id^="websites-"], [data-automation-id^="certification-"]');
-    return c ? c.getAttribute('data-automation-id').replace(/-\d+$/, '') : '';
+    if (c) return c.getAttribute('data-automation-id').replace(/-\d+$/, '');
+    const own = AID_SECTION[(e.getAttribute('data-automation-id') || '').replace(/^formField-/, '')];
+    if (own) return own;
+    let p = e.parentElement;
+    for (let i = 0; p && p !== document.body && i < 6; i++, p = p.parentElement) {
+      const h = p.getAttribute('aria-label') || (p.querySelector(':scope > h2, :scope > h3, :scope > h4, :scope > legend') || {}).innerText || '';
+      if (/^\s*work experience\b/i.test(h)) return 'workExperience';
+      if (/^\s*education\b/i.test(h)) return 'education';
+    }
+    return '';
   };
   const labelOf = r => { const l = r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`); return clean(l ? l.innerText : r.value); };
   for (const c of document.querySelectorAll('[data-automation-id^="formField-"]')) {
@@ -218,10 +232,15 @@ def _close_list(page):
         page.keyboard.press("Escape")
 
 
-SCHOOL_CHUNK = 3            # school search: type 3 characters at a time, then check the refreshed list
-SCHOOL_MAX_SCROLLS = 8      # if no search finds it: scroll the list at most 8 times...
+SCHOOL_MAX_SCROLLS = 8      # per search: scroll the results at most 8 times...
 SCHOOL_MAX_SEEN = 300       # ...or until about 300 options were looked at. Never the whole list.
 SCHOOL_NOT_FOUND = "school not found in list"
+FIELD_NOT_FOUND = "field of study not found in list"
+DEGREE_NOT_FOUND = "no option clearly matches your degree"
+SCHOOL_NOT_CLEARED = "the search box could not be emptied"
+SCHOOL_BAD_TEXT = "the search box didn't hold exactly the typed search"
+SCHOOL_FINAL = (SCHOOL_NOT_FOUND, FIELD_NOT_FOUND, DEGREE_NOT_FOUND, SCHOOL_NOT_CLEARED,
+                SCHOOL_BAD_TEXT)  # never searched again
 
 SCROLL_LIST_JS = r"""
 (lb) => {  // bring the last loaded option into view: lists that load more when scrolled then load the next batch
@@ -232,7 +251,7 @@ SCROLL_LIST_JS = r"""
 """
 
 
-SCHOOL_REFRESH_MS = 1500   # how long to wait for the school list to refresh after each typing step
+SCHOOL_REFRESH_MS = 1500   # how long to wait for the school list to refresh after a search
 
 
 def _wait_refresh(page, before, ms=None):
@@ -247,42 +266,102 @@ def _wait_refresh(page, before, ms=None):
     return _options(page)
 
 
-def _school_search(page, q, a, mem):
-    """Patient school search. Each search in engine.school_searches is typed a few characters at a time; after
-    every step the refreshed options are checked, and the first option that clearly means the same school and
-    campus is picked. If no search finds it, the list is scrolled (capped), then the box is cleared and the field
-    is left for Ali. Returns a problem string or None."""
-    v = a["value"]
-    inp = box(page, q).locator("input").first
-    _act(mem, q, "school search")  # the whole search counts once
-    texts, pick = [], None
-    for term in engine.school_searches(v):
+def _clear_box(inp):
+    """Empty the search box completely (select all + delete), then check it IS empty. 2 tries. True = empty."""
+    for _ in range(2):
+        try:
+            inp.click(timeout=3000)
+        except PWTimeout:
+            inp.focus(timeout=STEP_TIMEOUT_MS)
+        inp.press("Control+a", timeout=STEP_TIMEOUT_MS)
+        inp.press("Delete", timeout=STEP_TIMEOUT_MS)
+        if inp.input_value(timeout=STEP_TIMEOUT_MS) == "":  # read only to check, never printed
+            return True
         inp.fill("", timeout=STEP_TIMEOUT_MS)
-        page.wait_for_timeout(300)
-        for i in range(0, len(term), SCHOOL_CHUNK):
-            before = _options(page)
-            inp.press_sequentially(term[i:i + SCHOOL_CHUNK], delay=60, timeout=STEP_TIMEOUT_MS)
-            texts = _wait_refresh(page, before)
-            pick = engine.school_pick(v, texts)
-            if pick:
-                break
+        if inp.input_value(timeout=STEP_TIMEOUT_MS) == "":
+            return True
+    return False
+
+
+def _patient_search(page, q, mem, terms, pick_fn, not_found):
+    """A Workday search box that only shows results after Enter (School or University, Field of Study...), one
+    complete search at a time. Each search: clear the box and check it's empty, type the whole text, check the box
+    holds exactly that, press Enter (guard-checked: only in this dropdown's search box), wait for the list, look
+    through it (scrolling at most 8 times / ~300 options). pick_fn(options) chooses; the first search with a choice
+    wins and that option is clicked. Returns (problem or None, picked option)."""
+    inp = box(page, q).locator("input").first
+    _act(mem, q, "patient search")  # the whole search counts once
+    pick = None
+    for term in terms:
+        if not _clear_box(inp):
+            _close_list(page)
+            return SCHOOL_NOT_CLEARED, None
+        before = _options(page)
+        inp.press_sequentially(term, delay=40, timeout=STEP_TIMEOUT_MS)
+        if inp.input_value(timeout=STEP_TIMEOUT_MS) != term:  # something else got mixed in
+            _clear_box(inp)
+            _close_list(page)
+            return SCHOOL_BAD_TEXT, None
+        guard.search_enter(page, inp)  # Workday's prompt only searches on Enter
+        texts = _wait_refresh(page, before)
+        pick = pick_fn(texts) or (_scroll_for(page, pick_fn) if texts else None)
         if pick:
             break
-    if not pick and texts:
-        pick = _scroll_for_school(page, v)
     if not pick:
-        inp.fill("", timeout=STEP_TIMEOUT_MS)
+        _clear_box(inp)
         _close_list(page)
-        return SCHOOL_NOT_FOUND
+        return not_found, None
     _click_option(page, _options(page), pick, mem, q)
     page.wait_for_timeout(500)
     _close_list(page)
-    if engine.norm(pick) != engine.norm(v):
+    return None, pick
+
+
+def _school_search(page, q, a, mem):
+    """School or University: University of Michigan Riverton, Riverton, Michigan, UM Riverton; only an option that
+    clearly means the same school AND campus."""
+    v = a["value"]
+    problem, pick = _patient_search(page, q, mem, engine.school_searches(v),
+                                    lambda opts: engine.school_pick(v, opts), SCHOOL_NOT_FOUND)
+    if pick and engine.norm(pick) != engine.norm(v):
         a.update(value=pick, guess=True, note=f"school matched on its key words: {pick}")
-    return None
+    return problem
 
 
-def _scroll_for_school(page, v):
+def _field_of_study_search(page, q, a, mem):
+    """Field of Study / Major: the searches and accepted names from profile.yaml education (Computer Science first,
+    then clearly close fields, in your preference order). Never an unrelated field."""
+    searches, accept = engine.field_of_study_lists(mem.get("p"))
+    problem, pick = _patient_search(page, q, mem, searches, lambda opts: engine.field_of_study_pick(opts, accept),
+                                    FIELD_NOT_FOUND)
+    if pick:
+        a.update(value=pick, guess=True, note=f"close match for your major: {pick}")
+    return problem
+
+
+def _degree(page, q, a, mem):
+    """Degree: the first option, in profile.yaml education.degree_accept order, that clearly is your degree
+    (Bachelor of Science, B.S., BS, Bachelor's Degree...). Never Master's, Associate, MBA, Bachelor of Arts..."""
+    p = mem.get("p")
+    accept, majors = engine.degree_lists(p), engine.field_of_study_lists(p)[1]
+    pick_fn = lambda opts: engine.degree_pick(opts, accept, majors)  # noqa: E731
+    if q["kind"] == "combo":  # a search box: same patient search as School / Field of Study
+        problem, pick = _patient_search(page, q, mem, ["Bachelor of Science", "Bachelor"], pick_fn, DEGREE_NOT_FOUND)
+    else:
+        texts = _open_list(page, q, mem)
+        pick = pick_fn(texts) or (_scroll_for(page, pick_fn) if texts else None)
+        problem = None if pick else DEGREE_NOT_FOUND
+        if pick:
+            _click_option(page, _options(page), pick, mem, q)
+            page.wait_for_timeout(500)
+        _close_list(page)
+    if pick:
+        exact = engine.norm(pick) == engine.norm(accept[0])
+        a.update(value=pick, guess=not exact, note="" if exact else f"closest listed name for your degree: {pick}")
+    return problem
+
+
+def _scroll_for(page, pick_fn):
     """Scroll the open list a little at a time: at most SCHOOL_MAX_SCROLLS steps or ~SCHOOL_MAX_SEEN options."""
     lb = page.locator('[role="listbox"]').filter(visible=True).last
     if not lb.count():
@@ -297,7 +376,7 @@ def _scroll_for_school(page, v):
         if not set(now) - seen:  # nothing new: the end of the list
             break
         seen.update(now)
-        pick = engine.school_pick(v, now)
+        pick = pick_fn(now)
         if pick:
             return pick
     return None
@@ -308,12 +387,18 @@ def _fill_list(page, q, a, mem):
     v = a["value"]
     if q["kind"] == "combo" and engine.is_school_q(q):
         return _school_search(page, q, a, mem)
+    if q["kind"] == "combo" and engine.is_field_of_study_q(q):
+        return _field_of_study_search(page, q, a, mem)
+    if engine.is_degree_q(q):
+        return _degree(page, q, a, mem)
     texts = _open_list(page, q, mem)
     if q["kind"] == "combo" and not texts and not engine.is_source_q(q):
         _close_list(page)
         _act(mem, q, "type search")
         typed = engine.search_text(v)
-        box(page, q).locator("input").first.press_sequentially(typed[:40], delay=40)
+        inp = box(page, q).locator("input").first
+        inp.press_sequentially(typed[:40], delay=40)
+        guard.search_enter(page, inp)  # runs the prompt's search (Field of Study, Skills...); guard-checked
         page.wait_for_timeout(1500)
         texts = _options(page)
     path = []
@@ -673,14 +758,24 @@ WORK_MAP = [("job title", "job_title"), ("company", "company"), ("location", "lo
             ("currently work", "currently_work_here"), ("from", "start"), ("to", "end"),
             ("role description", "description")]
 EDU_MAP = [("school", "school"), ("university", "school"), ("degree", "degree"), ("field of study", "field_of_study"),
-           ("from", "start"), ("to", "end")]
+           ("major", "field_of_study"), ("from", "start"), ("first year", "start"), ("start", "start"),
+           ("to", "end"), ("last year", "end"), ("end", "end"), ("graduation", "end")]
+
+
+def _section_count(page, prefix, first_field):
+    """How many entries a section already shows: its numbered containers, or (on sites without them) how many
+    times its first field appears ('School or University' = one education entry)."""
+    return max(page.locator(f'[data-automation-id^="{prefix}"]').count(),
+               page.locator(AID(f"formField-{first_field}")).filter(visible=True).count())
 
 
 def add_sections(page, entries):
-    """Click Add once per resume entry in the Work Experience and Education sections (only if they're empty)."""
-    for name, items in (("work experience", entries.get("work_experience", [])), ("education", entries.get("education", []))):
-        prefix = "workExperience-" if name == "work experience" else "education-"
-        have = page.locator(f'[data-automation-id^="{prefix}"]').count()
+    """Click Add only for resume entries the page doesn't show yet. Education: never more than ONE entry (your
+    college), so Add for education is clicked at most once, and only when there's no education entry at all."""
+    for name, items, prefix, first in (
+            ("work experience", entries.get("work_experience", []), "workExperience-", "jobTitle"),
+            ("education", entries.get("education", [])[:1], "education-", "school")):
+        have = _section_count(page, prefix, first)
         for _ in range(max(0, len(items) - have)):
             adds = page.evaluate(ADD_BUTTONS_JS)
             hit = next((a for a in adds if name in a["section"].lower()), None)
@@ -692,6 +787,15 @@ def add_sections(page, entries):
 
 EXPECTED_RE = re.compile(r"\b(actual or expected|expected or actual|degree status|graduation status|"
                          r"completed or expected)\b")
+
+
+def one_education(entries, p):
+    """Your ONE education entry: the resume entry for your college (never high school, never a second one).
+    Falls back to profile.yaml's education when the resume gives none."""
+    edu = [e for e in entries.get("education", []) if not re.search(r"high school", e.get("school") or "", re.I)]
+    school = profile_education(p)["school"]
+    mine = [e for e in edu if school and engine.school_pick(school, [e.get("school") or ""])]
+    return (mine or edu)[:1]
 
 
 def profile_education(p):
@@ -709,11 +813,19 @@ def resume_answer(q, entries, counters, p=None):
     if sec not in ("workExperience", "education"):
         return None
     L = engine.norm(q["label"])
-    items = entries.get("work_experience" if sec == "workExperience" else "education", [])
+    if engine.MULTI_EDU_RE.search(L):  # "more than one college?" / "how many degrees?": the engine answers No / 1
+        return None
     pe = profile_education(p)
     if sec == "education":
+        items = one_education(entries, p)  # your college only: one entry, never high school
         if not items and pe["school"]:  # the resume gave no education entry: use profile.yaml's
             items = [{k: pe[k] for k in ("school", "degree", "field_of_study", "start", "end")}]
+        if q.get("nth", 1) > 1:
+            return {"value": None, "note": "a second education entry is on the page (you have one college): "
+                                           "remove it yourself with its Delete button"}
+    else:
+        items = entries.get("work_experience", [])
+    if sec == "education":
         if EXPECTED_RE.search(L) and q["kind"] != "date":  # a separate Actual/Expected choice
             return {"value": pe["end_status"] or None, "note": "from profile.yaml (education end_status)",
                     "guess": False} if pe["end_status"] else {"value": None, "note": "set education end_status"}
@@ -735,10 +847,9 @@ def resume_answer(q, entries, counters, p=None):
                 return {"value": "Yes" if item.get("currently_work_here") else None, "note": ""}
             if field == "end" and item.get("currently_work_here"):
                 return {"value": None, "note": "currently working there"}
-            if sec == "education" and field in ("start", "end") and pe[field] and \
-                    engine.school_pick(pe["school"], [item.get("school") or pe["school"]]):
+            if sec == "education" and field in ("start", "end") and pe[field]:
                 return {"value": pe[field], "note": f"from profile.yaml (education {field})", "guess": False}
-            val = item.get(field) or None
+            val = item.get(field) or (pe.get(field) if sec == "education" else None) or None
             exact = q["kind"] in ("text", "textarea", "date")
             return {"value": val, "note": "word for word from resume" if exact else "closest option to your resume",
                     "guess": not exact}
@@ -794,7 +905,8 @@ def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pa
     Save and Continue. If Workday still shows errors on pass 3, it pauses and lists the fields for Ali to fix."""
     page.set_default_timeout(STEP_TIMEOUT_MS)  # no click/type/wait can hang the run
     mem = {"tries": {}, "actions": {}, "gave_up": set(), "decided": {}, "options": {}, "added": set(),
-           "prefilled": {}, "uploaded": set()}
+           "prefilled": {}, "uploaded": set(), "p": p}
+    entries = dict(entries, education=one_education(entries, p))  # one education entry: your college
     cost, passes, relogins, first = 0.0, {}, 0, True
     tag = f"#{posting['id']}"
     for _ in range(30):  # ~6 pages x up to 3 passes, plus sign-ins; each page is capped separately
@@ -1198,7 +1310,7 @@ def _try_field(page, q, a, mem, resume_path, notes):
         except GuardError as e:
             problem = f"guard: {e}"
             break
-        if problem == SCHOOL_NOT_FOUND:  # the whole search already ran: a second try wouldn't find more
+        if problem in SCHOOL_FINAL:  # the whole search already ran (or the box misbehaves): never search again
             break
         if not problem:
             page.wait_for_timeout(500)
