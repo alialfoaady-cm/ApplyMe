@@ -52,9 +52,12 @@ HAS_VALUE_JS = r"""
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   if (c.querySelector('[data-automation-id="selectedItem"]')) return true;
+  const btn = [...c.querySelectorAll('button[aria-haspopup="listbox"]')].find(vis);
+  const typable = [...c.querySelectorAll('input')].some(i => vis(i) && !i.readOnly && !i.disabled &&
+                                                        ['', 'text', 'search'].includes((i.getAttribute('type') || '').toLowerCase()));
+  if (btn && !typable) { const v = clean(btn.innerText); return !!v && !/^select one$/i.test(v); }  // click dropdown
   if (c.querySelector('[data-uxi-widget-type="selectinput"], [data-automation-id="multiselectInputContainer"], [data-automation-id="searchBox"]'))
     return false;                      // a search list counts only once an option is picked (typed text doesn't)
-  const btn = c.querySelector('button[aria-haspopup="listbox"]');
   if (btn) { const v = clean(btn.innerText); return !!v && !/^select one$/i.test(v); }
   const boxes = c.querySelectorAll('input[type=radio], input[type=checkbox]');
   if (boxes.length) return [...boxes].some(b => b.checked);
@@ -67,9 +70,23 @@ HAS_VALUE_JS = r"""
 }
 """
 
+# What kind of list control a field has: 'dropdown' = a button that opens a list when clicked (no box to type in),
+# 'search' = a text box you type a search into, '' = neither.
+WIDGET_JS = r"""
+(c) => {
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const typable = [...c.querySelectorAll('input')].some(i => vis(i) && !i.readOnly && !i.disabled &&
+                                                        ['', 'text', 'search'].includes((i.getAttribute('type') || '').toLowerCase()));
+  const trigger = [...c.querySelectorAll('button[aria-haspopup="listbox"], [role="combobox"]:not(input), [aria-haspopup="listbox"]:not(input)')].some(vis);
+  if (trigger && !typable) return 'dropdown';
+  return typable ? 'search' : '';
+}
+"""
+
 READ_JS = r"""
 () => {
   const hasValue = """ + HAS_VALUE_JS + r""";
+  const widgetOf = """ + WIDGET_JS + r""";
   const out = [], seen = {};
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
@@ -104,6 +121,7 @@ READ_JS = r"""
     const q = {key: aid + '#' + seen[aid], aid, nth: seen[aid], label, required, section: sectionOf(c),
                options: [], kind: 'text', description: ''};
     if (c.querySelector('[data-automation-id^="dateSection"]')) q.kind = 'date';
+    else if (widgetOf(c) === 'dropdown') q.kind = 'select';  // click to open a list, click an option: never typed in
     else if (c.querySelector('[data-uxi-widget-type="selectinput"], [data-automation-id="multiselectInputContainer"], [data-automation-id="searchBox"]')) q.kind = 'combo';
     else if (c.querySelector('button[aria-haspopup="listbox"]')) q.kind = 'select';
     else if (c.querySelector('input[type=radio]')) { q.kind = 'radio'; q.options = [...c.querySelectorAll('input[type=radio]')].map(labelOf); }
@@ -186,11 +204,159 @@ def _wait_options(page, timeout=4000):
     return _options(page)
 
 
-def _open_list(page, q, mem):
+TRIGGER = 'button[aria-haspopup="listbox"], [role="combobox"]:not(input), [aria-haspopup="listbox"]:not(input)'
+
+
+def widget_type(page, q):
+    """'dropdown' (click to open a list, click an option: never typed in), 'search' (a box to type a search into)
+    or ''. Checked on the page right before acting."""
+    try:
+        return box(page, q).evaluate(WIDGET_JS, timeout=STEP_TIMEOUT_MS)
+    except Exception:
+        return ""
+
+
+def _trigger(page, q):
+    return box(page, q).locator(TRIGGER).filter(visible=True).first
+
+
+CONTROL_JS = r"""e => ({tag: e.tagName.toLowerCase(), aid: e.getAttribute('data-automation-id'), role: e.getAttribute('role'),
+                         type: e.getAttribute('type'), haspopup: e.getAttribute('aria-haspopup'),
+                         layer: !!(e.parentElement && e.parentElement.querySelector(':scope > [data-automation-id="click_filter"]'))})"""
+OPEN_WAIT_MS = 3000  # after each way of opening: wait up to ~3 s for THIS field's list to appear and finish loading
+LIST_SEL = ('[role="listbox"], [role="menu"], [data-automation-id="activeListContainer"], '
+            '[data-automation-id="popUpDialog"]')
+
+# Options of the list that belongs to THIS dropdown, and nothing else. The list is found by (1) the button's own
+# aria-controls / aria-owns link, (2) a listbox inside this field, or (3) a popup list that appeared after the click
+# (lists that were already on the page are marked before each click and skipped). Selected-answer chips/pills and
+# other fields' values are never read as options; they are only counted. The chosen list and its options get a
+# temporary data-applyme-list / data-applyme-opt mark so the click lands on exactly that option.
+FIELD_OPTIONS_JS = r"""
+(trig, markBefore) => {
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const LISTS = '""" + LIST_SEL.replace("'", "\\'") + r"""';
+  if (markBefore) { for (const e of document.querySelectorAll(LISTS)) e.__applymeBefore = true; return null; }
+  const field = trig.closest('[data-automation-id^="formField-"]') || trig.parentElement;
+  const OPT = '[role="option"], [data-automation-id="promptOption"], [role="menuitem"]';
+  const otherField = e => { const f = e.closest('[data-automation-id^="formField-"]'); return !!f && f !== field; };
+  const chip = o => !!o.closest('[data-automation-id="selectedItem"], [data-automation-id="selectedItemList"], ' +
+                                '[data-automation-id*="pill" i], [data-automation-id*="Pill"]') || otherField(o);
+  const chips = [...document.querySelectorAll(OPT)].filter(o => vis(o) && chip(o)).length;
+  let list = null, from = '';
+  const ids = ((trig.getAttribute('aria-controls') || '') + ' ' + (trig.getAttribute('aria-owns') || '')).split(/\s+/).filter(Boolean);
+  for (const id of ids) { const e = document.getElementById(id); if (e && vis(e)) { list = e; from = 'listbox via aria-controls'; break; } }
+  if (!list) { const e = [...field.querySelectorAll(LISTS)].find(vis); if (e) { list = e; from = 'listbox in the field'; } }
+  if (!list) {
+    const pops = [...document.querySelectorAll(LISTS)].filter(e => vis(e) && !e.__applymeBefore && !e.closest('header') && !otherField(e));
+    if (pops.length) { list = pops[pops.length - 1]; from = 'popup container'; }
+  }
+  for (const e of document.querySelectorAll('[data-applyme-opt]')) e.removeAttribute('data-applyme-opt');
+  for (const e of document.querySelectorAll('[data-applyme-list]')) e.removeAttribute('data-applyme-list');
+  if (!list) return {from: '', texts: [], chips, loading: false};
+  list.setAttribute('data-applyme-list', '1');
+  const opts = [...list.querySelectorAll(OPT)].filter(o => vis(o) && !chip(o));
+  opts.forEach((o, i) => o.setAttribute('data-applyme-opt', String(i)));
+  const texts = opts.map(o => clean(o.innerText));
+  const loading = !texts.length || texts.some(x => /^loading\b/i.test(x)) ||
+                  !!list.querySelector('[data-automation-id="loadingSpinner"], [aria-busy="true"]') || list.getAttribute('aria-busy') === 'true';
+  return {from, texts, chips, loading};
+}
+"""
+
+
+def _read_field_options(trig, mark_before=False):
+    """{'from': where the options came from, 'texts': option labels, 'chips': chips ignored, 'loading': bool}."""
+    try:
+        return trig.evaluate(FIELD_OPTIONS_JS, mark_before, timeout=STEP_TIMEOUT_MS) or \
+            {"from": "", "texts": [], "chips": 0, "loading": False}
+    except Exception:
+        return {"from": "", "texts": [], "chips": 0, "loading": False}
+
+
+def _wait_field_list(page, trig, ms=None):
+    """Wait up to ~3 s for this field's own list to appear with its options loaded (not empty, no 'Loading')."""
+    end = time.time() + (ms or OPEN_WAIT_MS) / 1000
+    r = _read_field_options(trig)
+    while (not r["texts"] or r["loading"]) and time.time() < end:
+        page.wait_for_timeout(250)
+        r = _read_field_options(trig)
+    if r["loading"]:
+        r = dict(r, texts=[])
+    return r
+
+
+def _open_dropdown(page, q, mem):
+    """Open a CLICK dropdown and make sure ITS list really opened. Ways, in order, stopping at the first that shows
+    this field's own options: (a) the click layer right next to the control (inside this field: never the page
+    header), (b) a normal click, (c) a real mouse click at the centre of the control, (d) focus it and press Space,
+    then ArrowDown (guard-checked: only on a dropdown button, never Enter), (e) a forced click. After each way it
+    waits up to ~3 s for the list. 10 s limit per step. Each way, the control's automation-id/tag/role and where the
+    options came from (names only) go to the debug file. Returns the option labels."""
     _act(mem, q, "open")
-    b = box(page, q)
-    target = b.locator('button[aria-haspopup="listbox"]').first if q["kind"] == "select" else b.locator("input").first
-    target.click()
+    trig, field = _trigger(page, q), box(page, q)
+    layer = field.locator(AID("click_filter")).filter(visible=True)  # inside this field only
+    try:
+        control = trig.evaluate(CONTROL_JS, timeout=STEP_TIMEOUT_MS)
+    except Exception:
+        control = None
+
+    def bbox_click():
+        bb = trig.bounding_box(timeout=STEP_TIMEOUT_MS)
+        if not bb:
+            raise RuntimeError("the control has no box on screen")
+        page.mouse.click(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+
+    def key(k):
+        trig.focus(timeout=STEP_TIMEOUT_MS)
+        guard.press_dropdown_key(trig, k)
+    ways = []
+    if layer.count():
+        ways.append(("click-layer", lambda: layer.first.click(timeout=STEP_TIMEOUT_MS)))
+    ways += [("click", lambda: trig.click(timeout=STEP_TIMEOUT_MS)), ("mouse-centre", bbox_click),
+             ("space", lambda: key("Space")), ("arrow-down", lambda: key("ArrowDown")),
+             ("forced-click", lambda: trig.click(force=True, timeout=STEP_TIMEOUT_MS))]
+    r, worked, log = {"from": "", "texts": [], "chips": 0}, None, []
+    for name, do in ways:
+        try:
+            _read_field_options(trig, mark_before=True)  # lists already on the page are not this field's list
+            do()
+            r = _wait_field_list(page, trig)
+            result = f"opened ({r['from']})" if r["texts"] else "no list"
+        except GuardError as e:
+            result = f"refused by guard ({e})"
+        except Exception as e:
+            result = f"failed ({type(e).__name__})"
+        log.append({"way": name, "result": result})
+        if r["texts"]:
+            worked = name
+            break
+    mem["last_list"] = {"options_from": r["from"] or None, "chips_ignored": r["chips"] > 0,
+                        "chips_ignored_count": r["chips"]}
+    dbg = mem.get("debug")
+    if dbg:  # names only: never values
+        with open(dbg, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"open_dropdown": q.get("label") or q["aid"], "field": q["aid"], "control": control,
+                                "tries": log, "worked": worked, **mem["last_list"]}) + "\n")
+    return r["texts"]
+
+
+def _click_field_option(page, q, pick, mem):
+    """Click the chosen option inside THIS field's own list (never a chip or another field's value)."""
+    trig = _trigger(page, q)
+    texts = _read_field_options(trig)["texts"]
+    if pick not in texts:
+        raise RuntimeError("the chosen option is no longer in the list")
+    _act(mem, q, f"pick {engine.norm(pick)[:30]}")
+    safe_click(page.locator(f'[data-applyme-opt="{texts.index(pick)}"]').first, "option", pick)
+
+
+def _open_list(page, q, mem):
+    if q["kind"] == "select":  # a click dropdown: try each way until the list really opens
+        return _open_dropdown(page, q, mem)
+    _act(mem, q, "open")
+    box(page, q).locator("input").first.click(timeout=STEP_TIMEOUT_MS)
     return _wait_options(page)
 
 
@@ -237,10 +403,12 @@ SCHOOL_MAX_SEEN = 300       # ...or until about 300 options were looked at. Neve
 SCHOOL_NOT_FOUND = "school not found in list"
 FIELD_NOT_FOUND = "field of study not found in list"
 DEGREE_NOT_FOUND = "no option clearly matches your degree"
+DROPDOWN_NO_MATCH = "no option in the list clearly matches"
+LIST_NOT_OPEN = "the list didn't open"
 SCHOOL_NOT_CLEARED = "the search box could not be emptied"
 SCHOOL_BAD_TEXT = "the search box didn't hold exactly the typed search"
-SCHOOL_FINAL = (SCHOOL_NOT_FOUND, FIELD_NOT_FOUND, DEGREE_NOT_FOUND, SCHOOL_NOT_CLEARED,
-                SCHOOL_BAD_TEXT)  # never searched again
+SCHOOL_FINAL = (SCHOOL_NOT_FOUND, FIELD_NOT_FOUND, DEGREE_NOT_FOUND, DROPDOWN_NO_MATCH, LIST_NOT_OPEN, SCHOOL_NOT_CLEARED,
+                SCHOOL_BAD_TEXT)  # the whole list was already checked: never tried again
 
 SCROLL_LIST_JS = r"""
 (lb) => {  // bring the last loaded option into view: lists that load more when scrolled then load the next batch
@@ -340,39 +508,134 @@ def _field_of_study_search(page, q, a, mem):
 
 
 def _degree(page, q, a, mem):
-    """Degree: the first option, in profile.yaml education.degree_accept order, that clearly is your degree
-    (Bachelor of Science, B.S., BS, Bachelor's Degree...). Never Master's, Associate, MBA, Bachelor of Arts..."""
+    """Degree as a SEARCH box: the same patient search as School / Field of Study. (A click dropdown is handled by
+    _fill_dropdown.) The first option, in profile.yaml education.degree_accept order, that clearly is your degree."""
     p = mem.get("p")
     accept, majors = engine.degree_lists(p), engine.field_of_study_lists(p)[1]
-    pick_fn = lambda opts: engine.degree_pick(opts, accept, majors)  # noqa: E731
-    if q["kind"] == "combo":  # a search box: same patient search as School / Field of Study
-        problem, pick = _patient_search(page, q, mem, ["Bachelor of Science", "Bachelor"], pick_fn, DEGREE_NOT_FOUND)
-    else:
-        texts = _open_list(page, q, mem)
-        pick = pick_fn(texts) or (_scroll_for(page, pick_fn) if texts else None)
-        problem = None if pick else DEGREE_NOT_FOUND
-        if pick:
-            _click_option(page, _options(page), pick, mem, q)
-            page.wait_for_timeout(500)
-        _close_list(page)
+    problem, pick = _patient_search(page, q, mem, ["Bachelor of Science", "Bachelor"],
+                                    lambda opts: engine.degree_pick(opts, accept, majors), DEGREE_NOT_FOUND)
     if pick:
         exact = engine.norm(pick) == engine.norm(accept[0])
         a.update(value=pick, guess=not exact, note="" if exact else f"closest listed name for your degree: {pick}")
     return problem
 
 
-def _scroll_for(page, pick_fn):
-    """Scroll the open list a little at a time: at most SCHOOL_MAX_SCROLLS steps or ~SCHOOL_MAX_SEEN options."""
-    lb = page.locator('[role="listbox"]').filter(visible=True).last
+# Dropdowns whose OPTION LABELS may go to the debug file (Workday's own lists, nothing about you). Never for name,
+# address, email, phone number, dates or free-text answers.
+LOG_OPTIONS_RE = re.compile(r"\b(degree|field of study|major|state|province|country|territory|phone device type|"
+                            r"phone type|device type|how did you hear|referral source|source)\b")
+NO_LOG_RE = re.compile(r"\b(name|address|street|city|zip|postal|e ?mail|date|signature|number)\b")
+
+
+def _may_log_options(q):
+    L = engine.norm(q.get("label", ""))
+    return bool(LOG_OPTIONS_RE.search(L)) and not NO_LOG_RE.search(L)
+
+
+def _dropdown_choice(q, v, texts, mem):
+    """Which option to click in a click dropdown, by question:
+    (option or None, exact, note for the double-check box, which accepted entry / rule matched)."""
+    p = mem.get("p")
+    if engine.is_degree_q(q):
+        accept = engine.degree_lists(p)
+        o, entry = engine.degree_match(texts, accept, engine.field_of_study_lists(p)[1])
+        return (o, bool(o) and engine.norm(o) == engine.norm(accept[0]), f"closest listed name for your degree: {o}",
+                f"degree_accept: {entry}" if entry else None)
+    if engine.is_field_of_study_q(q):
+        o, entry = engine.field_of_study_match(texts, engine.field_of_study_lists(p)[1])
+        return o, False, "close match for your major", f"field_of_study_accept: {entry}" if entry else None
+    if engine.is_school_q(q):
+        o = engine.school_pick(v, texts)
+        return (o, bool(o) and engine.norm(o) == engine.norm(v), f"school matched on its key words: {o}",
+                "same school and campus key words" if o else None)
+    o, exact = _choose(v, texts, q)
+    rule = None if not o else "low-risk order (Job Board/Online, Company Website, LinkedIn, Other)" \
+        if engine.is_source_q(q) else "United States option" if engine.is_us(v) else \
+        "exact match" if exact else "clear match"
+    return o, exact, ("closest reasonable option (low-risk question): check it" if engine.is_source_q(q)
+                      else f"closest clear match: {o}"), rule
+
+
+def _fill_dropdown(page, q, a, mem):
+    """A CLICK dropdown (Degree, Phone Device Type, State, Country...): click it to open the list, read the options,
+    click the best one (same clear-match rules as everywhere), then check the field shows it. Never types and never
+    presses Enter. Every step has the 10 s limit. The outcome goes to the debug file (counts and yes/no; option
+    labels only for non-personal lists). Returns a problem string or None."""
+    log = {"dropdown_outcome": q.get("label") or q["aid"], "field": q["aid"], "options_shown": 0, "matched": False,
+           "matched_entry": None, "option_clicked": False, "field_shows_choice": False, "problem": None}
+    try:
+        problem = _fill_dropdown_steps(page, q, a, mem, log)
+    except Exception as e:
+        log["problem"] = f"error ({type(e).__name__})"
+        raise
+    else:
+        log["problem"] = problem
+        return problem
+    finally:
+        dbg = mem.get("debug")
+        if dbg:
+            with open(dbg, "a", encoding="utf-8") as f:
+                f.write(json.dumps(log) + "\n")
+
+
+def _fill_dropdown_steps(page, q, a, mem, log):
+    texts = [t for t in _open_dropdown(page, q, mem) if t and not re.match(r"^select one$", t, re.I)]
+    log.update(mem.get("last_list") or {})  # which container the options came from, chips ignored (count only)
+    log["options_shown"] = len(texts)
+    if _may_log_options(q):
+        log["options"] = texts[:80]
+    if not texts:
+        _close_list(page)
+        return LIST_NOT_OPEN
+    pick, exact, note, entry = _dropdown_choice(q, a["value"], texts, mem)
+    if not pick:
+        trig = _trigger(page, q)
+        pick_fn = lambda opts: _dropdown_choice(q, a["value"], opts, mem)[0]  # noqa: E731
+        pick = _scroll_for(page, pick_fn, reader=lambda: _read_field_options(trig)["texts"],
+                           lb=page.locator('[data-applyme-list="1"]').first)
+        if pick:
+            exact, note, entry = _dropdown_choice(q, a["value"], [pick], mem)[1:]
+            log["found_after_scrolling"] = True
+    log.update(matched=bool(pick), matched_entry=entry)
+    if not pick:
+        _close_list(page)
+        return DROPDOWN_NO_MATCH
+    _click_field_option(page, q, pick, mem)  # inside this field's own list only
+    log["option_clicked"] = True
+    page.wait_for_timeout(500)
+    _close_list(page)
+    try:  # the field must now show the chosen option (read only to compare, never printed or logged)
+        shown = engine.norm(_trigger(page, q).inner_text(timeout=STEP_TIMEOUT_MS))
+    except Exception:
+        shown = ""
+    log["field_shows_choice"] = engine.norm(pick) in shown
+    if not log["field_shows_choice"]:
+        return "the field didn't show the chosen option"
+    if not exact:
+        a.update(value=pick, guess=True, note=note)
+    else:
+        a["value"] = pick
+    return None
+
+
+def _scroll_for(page, pick_fn, reader=None, lb=None):
+    """Scroll the open list a little at a time: at most SCHOOL_MAX_SCROLLS steps or ~SCHOOL_MAX_SEEN options.
+    reader/lb: read and scroll only a given field's own list (click dropdowns)."""
+    read = reader or (lambda: _options(page))
+    lb = lb if lb is not None else page.locator('[role="listbox"]').filter(visible=True).last
     if not lb.count():
         return None
-    seen = set(_options(page))
+    seen = set(read())
     for _ in range(SCHOOL_MAX_SCROLLS):
         if len(seen) >= SCHOOL_MAX_SEEN:
             break
-        before = _options(page)
+        before = read()
         lb.evaluate(SCROLL_LIST_JS, timeout=STEP_TIMEOUT_MS)
-        now = _wait_refresh(page, before, min(1000, SCHOOL_REFRESH_MS))
+        end = time.time() + min(1000, SCHOOL_REFRESH_MS) / 1000
+        now = read()
+        while now == before and time.time() < end:
+            page.wait_for_timeout(250)
+            now = read()
         if not set(now) - seen:  # nothing new: the end of the list
             break
         seen.update(now)
@@ -385,6 +648,8 @@ def _scroll_for(page, pick_fn):
 def _fill_list(page, q, a, mem):
     """Button lists and search lists. Each level of a nested list is opened once and gets one pick."""
     v = a["value"]
+    if widget_type(page, q) == "dropdown":  # a click list: open, click an option, check it shows. Never typed in.
+        return _fill_dropdown(page, q, a, mem)
     if q["kind"] == "combo" and engine.is_school_q(q):
         return _school_search(page, q, a, mem)
     if q["kind"] == "combo" and engine.is_field_of_study_q(q):
@@ -905,7 +1170,7 @@ def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pa
     Save and Continue. If Workday still shows errors on pass 3, it pauses and lists the fields for Ali to fix."""
     page.set_default_timeout(STEP_TIMEOUT_MS)  # no click/type/wait can hang the run
     mem = {"tries": {}, "actions": {}, "gave_up": set(), "decided": {}, "options": {}, "added": set(),
-           "prefilled": {}, "uploaded": set(), "p": p}
+           "prefilled": {}, "uploaded": set(), "p": p, "debug": debug_path}
     entries = dict(entries, education=one_education(entries, p))  # one education entry: your college
     cost, passes, relogins, first = 0.0, {}, 0, True
     tag = f"#{posting['id']}"
@@ -1147,16 +1412,38 @@ def open_application(page, debug_path=None):
     return True, notes, resumed
 
 
-def workday_messages(page, p):
-    """Workday's own error/alert text on the page, with anything that looks like your details blanked out."""
-    t = errors_text(page)
+def _redact(text, p):
+    """Blank out anything that looks like your details (name, email, phone, address, long numbers)."""
     personal = [p.get(k) for k in ("name", "email", "phone", "links", "emergency_contact")] + \
         [(p.get("location") or {}).get(k) for k in ("street_address", "zip", "city")]
     secrets = [str(v) for v in _flat(personal) if isinstance(v, (str, int)) and len(str(v)) >= 3]
     for s in sorted(secrets, key=len, reverse=True):
-        t = t.replace(s, "…")
-    t = re.sub(r"\S+@\S+", "…", t)
-    return re.sub(r"\d[\d\s().-]{3,}\d", "…", t)
+        text = text.replace(s, "…")
+    text = re.sub(r"\S+@\S+", "…", text)
+    return re.sub(r"\d[\d\s().-]{3,}\d", "…", text)
+
+
+def workday_messages(page, p):
+    """Workday's own error/alert text on the page, with anything that looks like your details blanked out."""
+    return _redact(errors_text(page), p or {})
+
+
+def _safe_reason(a, p):
+    """Why a field was left for you, without any value: the problem, or the note cut before anything it wanted."""
+    r = a.get("problem") or a.get("note") or "needs your answer"
+    r = re.split(r";\s*ApplyMe stopped|\(wanted|: fill it yourself \(", r)[0].strip(" ;:")
+    return _redact(r, p or {})[:140] or "needs your answer"
+
+
+def _report_left(mem):
+    """At the end of each page pass: one line per field left for you, with its reason (never a value).
+    Each field is reported once."""
+    done = mem.setdefault("reported", set())
+    for key, a in mem["decided"].items():
+        if a.get("ask") and key not in done:
+            done.add(key)
+            label = str(a.get("label") or key).split(": ", 1)[-1][:60]
+            print(f"   left for you: '{label}' ({_safe_reason(a, mem.get('p'))})")
 
 
 def _flat(x):
@@ -1239,6 +1526,7 @@ def _do_pass(con, cfg, here, page, posting, p, ask_fn, entries, resume_path, tit
             acted = True
         if not acted:
             break
+    _report_left(mem)
     return cost
 
 
@@ -1322,4 +1610,3 @@ def _try_field(page, q, a, mem, resume_path, notes):
     wanted = a["value"]
     a.update(value=None, ask=True, idle=True, problem=problem,
              note=f"{problem}; ApplyMe stopped touching it: fill it yourself (wanted: {browser._show(wanted)})")
-    print(f"   left for you: '{q['label'][:60]}' ({problem})")  # label and reason only, never the value

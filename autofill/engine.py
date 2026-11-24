@@ -268,20 +268,25 @@ def _degree_key(s):
     return re.sub(r"(?<=bachelor)s$", "", s)
 
 
-def degree_pick(options, accept=DEGREE_ACCEPT, major_accept=None):
-    """The first option, in your preference order, that IS one of the accepted degree names (spelling, plural,
-    apostrophe, 'Degree' and '(B.S.)' ignored), or 'Bachelor of Science in <your major / a close field>'.
-    Never Master's, Associate, Doctorate, Certificate, High School, GED, MBA or a 'Bachelor of' anything else."""
+def degree_match(options, accept=DEGREE_ACCEPT, major_accept=None):
+    """(option, accepted entry it matched) or (None, None). The first option, in your preference order, that IS one
+    of the accepted degree names (spelling, plural, apostrophe, 'Degree' and '(B.S.)' ignored), or 'Bachelor of
+    Science in <your major / a close field>'. Never Master's, Associate, Doctorate, Certificate, High School, GED,
+    MBA or a 'Bachelor of' anything else."""
     ok = [o for o in options if o and not DEGREE_NEVER.search(norm(o))]
     for name in accept:
         for o in ok:
             if _degree_key(o) == _degree_key(name):
-                return o
+                return o, name
     for o in ok:  # "Bachelor of Science in Computer Science"
         m = re.match(r"^\s*(bachelor of science|b\.?\s?s\.?)\s+in\s+(.+)$", o, re.I)
         if m and field_of_study_pick([m.group(2)], major_accept or FOS_ACCEPT):
-            return o
-    return None
+            return o, "Bachelor of Science in <your field>"
+    return None, None
+
+
+def degree_pick(options, accept=DEGREE_ACCEPT, major_accept=None):
+    return degree_match(options, accept, major_accept)[0]
 
 
 def is_field_of_study_q(q):
@@ -300,15 +305,19 @@ def _fos_words(s):
     return {re.sub(r"(?<=[a-z]{4})s$", "", w) for w in norm(str(s).replace("&", " and ")).split() if w not in FOS_FILLER}
 
 
-def field_of_study_pick(options, accept=FOS_ACCEPT):
-    """The option that IS one of the accepted fields (same words in any order, plural or '&' allowed), the most
-    preferred first. Never an unrelated field (business, biology, nursing...): no partial or 'closest' matching."""
+def field_of_study_match(options, accept=FOS_ACCEPT):
+    """(option, accepted entry it matched) or (None, None): the option that IS one of the accepted fields (same
+    words in any order, plural or '&' allowed), the most preferred first. Never an unrelated field."""
     for name in accept:
         want = _fos_words(name)
         for o in options:
             if want and _fos_words(o) == want:
-                return o
-    return None
+                return o, name
+    return None, None
+
+
+def field_of_study_pick(options, accept=FOS_ACCEPT):
+    return field_of_study_match(options, accept)[0]
 
 
 # "Have you attended more than one college?", "How many degrees/education entries do you have?" -> No / one.

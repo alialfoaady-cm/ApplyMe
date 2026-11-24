@@ -1,0 +1,69 @@
+<!doctype html>
+<!-- Fake Workday click dropdowns that are hard to open:
+       Degree             a click layer sits on top; the button itself ignores clicks (only the layer opens it)
+       Phone Device Type  ignores every click; opens only with Space or ArrowDown on the focused button
+       State              a normal dropdown
+       Country            a normal dropdown; with #dead in the URL it never opens at all
+     Degree's list opens as a separate popup at the end of the page, linked by aria-controls (like real Workday).
+       #chip      an earlier School field shows a selected-answer chip (an option-like element) that must never be read
+       #late      Degree's list first shows "Loading…" and its real options only after 1.5 s
+       #chiponly  the chip is there but Degree never opens at all (must be left for you, never filled from the chip)
+     The header has its own click layer that must never be used. T counts opens (by how) and every Enter. -->
+<html><head><meta charset="utf-8"><style>
+  [data-automation-id^="formField-"] { margin: 8px 0; } .w { position: relative; display: inline-block; }
+  .w [data-automation-id=click_filter] { position: absolute; inset: 0; z-index: 5; }
+  [role=listbox] { border: 1px solid #888; } [role=option] { padding: 2px 6px; cursor: pointer; }
+</style></head><body>
+<header><span class="w"><button>Search jobs</button><div data-automation-id="click_filter" onclick="T.header++"></div></span></header>
+<div data-automation-id="progressBarActiveStep">current step 3 of 6 Application Questions</div>
+<div id="page"></div>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {opens: {}, picks: {}, header: 0, enters: 0, chipClicks: 0};
+const flags = location.hash.slice(1).split('-');
+const late = flags.includes('late'), chiponly = flags.includes('chiponly'), chips = chiponly || flags.includes('chip');
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; }, true);
+let list = null;
+const closeList = () => { if (list) { list.remove(); list = null; } };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+const dead = location.hash.includes('dead');
+const fields = [
+  ['degree', 'Degree', ['High School Diploma', "Associate's Degree", 'Bachelor of Arts', "Bachelor's Degree", "Master's Degree", 'MBA'], 'layer'],
+  ['phoneType', 'Phone Device Type', ['Home', 'Mobile', 'Work'], 'keys'],
+  ['state', 'State', ['Michigan', 'Minnesota', 'Ohio'], 'normal'],
+  ['country', 'Country', ['Canada', 'United States of America'], dead ? 'dead' : 'normal'],
+];
+const school = chips ? '<div data-automation-id="formField-school"><label>School or University*</label>' +
+  '<div data-automation-id="multiselectInputContainer"><input data-automation-id="searchBox"></div>' +
+  '<div data-automation-id="selectedItem"><div data-automation-id="promptOption" role="option" id="chip" onclick="T.chipClicks++">' +
+  'University of Michigan-Riverton</div></div></div>' : '';
+document.getElementById('page').innerHTML = school + fields.map(([aid, label, , how]) =>
+  `<div data-automation-id="formField-${aid}"><label>${label}*</label><span class="w">` +
+  `<button id="${aid}" type="button" aria-haspopup="listbox"${aid === 'degree' ? ' aria-controls="degree-list"' : ''}>Select One</button>` +
+  (how === 'layer' ? `<div data-automation-id="click_filter" id="${aid}-layer"></div>` : '') + `</span></div>`).join('');
+for (const [aid, , opts, how] of fields) {
+  const b = document.getElementById(aid);
+  const fill = l => { l.innerHTML = '';
+    for (const o of opts) { const d = document.createElement('div'); d.setAttribute('role', 'option'); d.textContent = o;
+      d.onclick = () => { T.picks[aid] = (T.picks[aid] || 0) + 1; b.textContent = o; closeList(); }; l.appendChild(d); } };
+  const open = by => { (T.opens[aid] = T.opens[aid] || []).push(by); closeList();
+    list = document.createElement('div'); list.setAttribute('role', 'listbox');
+    if (aid === 'degree' && late) {   // "Loading…" first, the real options after 1.5 s
+      list.innerHTML = '<div role="option">Loading…</div>'; const l = list; setTimeout(() => fill(l), 1500);
+    } else fill(list);
+    if (aid === 'degree') { list.id = 'degree-list'; document.body.appendChild(list); }  // a popup, linked by aria-controls
+    else b.closest('.w').after(list); };
+  if (how === 'normal') b.onclick = () => open('click');
+  if (how === 'layer' && !chiponly) document.getElementById(aid + '-layer').onclick = () => open('layer');  // the button ignores clicks
+  if (how === 'keys') b.addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'ArrowDown') { e.preventDefault(); open(e.key); } });
+}
+document.getElementById('next').onclick = () => {
+  window.SAVED = Object.fromEntries(fields.map(([aid]) => [aid, document.getElementById(aid).textContent]));
+  for (const e of document.querySelectorAll('[data-automation-id=errorMessage]')) e.remove();
+  let bad = 0;
+  for (const [aid] of fields) if (document.getElementById(aid).textContent === 'Select One') { bad++;
+    document.querySelector(`[data-automation-id="formField-${aid}"]`).insertAdjacentHTML('beforeend', '<div data-automation-id="errorMessage">Error: required</div>'); }
+  if (!bad) document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                                      '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

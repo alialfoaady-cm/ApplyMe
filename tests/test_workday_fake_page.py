@@ -18,7 +18,7 @@ P = yaml.safe_load(open(HERE / "profile.example.yaml", encoding="utf-8"))  # fak
 POSTING = {"id": 9, "company_id": 1, "company_name": "Fake Co", "fit_note": ""}
 
 
-def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=None):
+def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=None, debug_path=None):
     """Run fill_pages on the fake page. Returns (answers, notes, review, T counters, pills, pauses, stdout, asked)
     plus, with read_js, what that script read from the page at the end."""
     P_ = profile or P
@@ -44,7 +44,7 @@ def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=N
         answers, cost, review = workday.fill_pages(
             con, {}, HERE, page, POSTING, P_, lambda q, t: asked.append(q["label"]),
             lambda m: pauses.append(m) or (waits.pop(0) if waits else False), HERE / "resume.pdf",
-            entries, notes)
+            entries, notes, debug_path=debug_path)
         T = page.evaluate("window.T || null")
         pills = page.evaluate("[...document.querySelectorAll('[data-automation-id=selectedItem]')].map(e => e.textContent)")
         extra = page.evaluate(read_js) if read_js else None

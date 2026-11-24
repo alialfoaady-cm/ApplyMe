@@ -18,7 +18,7 @@
 <div id="page"></div>
 <button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
 <script>
-const T = window.T = {focus: {}, picks: {}, searched: {}, adds: {}};
+const T = window.T = {focus: {}, picks: {}, searched: {}, adds: {}, opens: {}, keys: {}};
 const bump = (o, k) => o[k] = (o[k] || 0) + 1;
 let list = null;
 function closeList() { if (list) { list.remove(); list = null; } }
@@ -39,10 +39,14 @@ const seg = (id, part, ph) => `<span class="d"><input id="${id}-${part}" data-au
   `<div data-automation-id="dateSection${part}-display" data-for="${id}-${part}">${ph}</div></span>`;
 const date = (aid, label, monthToo, req = true) =>
   field(aid, label, `<div data-automation-id="dateSectionWrapper">${monthToo ? seg(aid, 'Month', 'MM') : ''}${seg(aid, 'Year', 'YYYY')}</div>`, req);
-const select = (aid, label, opts, req = true) => {
+const select = (aid, label, opts, req = true, clickOnly = false) => {
   setTimeout(() => { const b = document.getElementById(aid);
-    b.onclick = () => showList(b, opts, v => { bump(T.picks, aid); b.textContent = v; closeList(); }); });
-  return field(aid, label, `<button id="${aid}" aria-haspopup="listbox">Select One</button>`, req);
+    b.onclick = () => { bump(T.opens, aid); showList(b, opts, v => { bump(T.picks, aid); b.textContent = v; closeList(); }); };
+    b.closest('[data-automation-id^="formField-"]').addEventListener('keydown', e => { if (e.key !== 'Escape') bump(T.keys, aid); }); });  // typing or Enter (Escape only closes a list)
+  const btn = `<button id="${aid}" aria-haspopup="listbox">Select One</button>`;
+  // clickOnly: like GM's Degree: a click dropdown that carries Workday's "selectinput" marker and a hidden input,
+  // but no box to type in
+  return field(aid, label, clickOnly ? `<div data-uxi-widget-type="selectinput">${btn}<input type="hidden" name="${aid}"></div>` : btn, req);
 };
 const gm = location.hash.includes('gm');  // #gm: like GM's page (see the note at the top)
 const words = s => s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -64,7 +68,7 @@ const edu = gm
   ? combo('school', 'School or University', ['University of Michigan', 'University of Michigan - Flint',
           'University of Michigan - Riverton', 'Henry Ford College', 'Riverton High School']) +
     select('degree', 'Degree', ['High School Diploma', 'GED', "Associate's Degree", 'Bachelor of Arts', 'Bachelor of Fine Arts',
-          'Bachelor of Science in Nursing', "Bachelor's Degree", "Master's Degree", 'MBA', 'Doctorate', 'Certificate']) +
+          'Bachelor of Science in Nursing', "Bachelor's Degree", "Master's Degree", 'MBA', 'Doctorate', 'Certificate'], true, true) +
     combo('fieldOfStudy', 'Field of Study', ['Business Administration', 'Biology', 'Nursing', 'Computer Science Education',
           'Computer and Information Sciences']) +
     text('gradeAverage', 'Overall Result (GPA)', false) +

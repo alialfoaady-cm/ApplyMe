@@ -38,6 +38,8 @@ def check(text, purpose, chosen=None):
     if purpose == "nav":
         if t not in NAV_ALLOWED:
             raise GuardError(f'refused to click "{text.strip()}" (not on the allowed list)')
+    elif purpose == "dropdown":  # opening a dropdown list (its shown text is the current choice or "Select One")
+        pass
     elif purpose == "option":
         if chosen is None or t != _norm(chosen):
             raise GuardError(f'refused to click "{text.strip()}" (not the chosen answer "{chosen}")')
@@ -83,6 +85,36 @@ def search_enter(page, locator):
     """Press Enter to run a dropdown's search, only after check_search_enter passes."""
     check_search_enter(locator)
     page.keyboard.press("Enter")
+
+
+# Space / ArrowDown are allowed ONLY on a focused dropdown BUTTON (they just open its list). Never Enter.
+DROPDOWN_KEYS = ("Space", "ArrowDown")
+DROPDOWN_KEY_JS = r"""
+(target) => {
+  const el = document.activeElement;
+  if (!el || el !== target) return 'the dropdown is not the focused element';
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable) return 'the focused element is a text box';
+  const dropdown = el.getAttribute('aria-haspopup') === 'listbox' || el.getAttribute('role') === 'combobox';
+  if (!dropdown) return 'the focused element is not a dropdown button';
+  if (el.closest('form') && el.type === 'submit') return 'it could submit a form';  // a key on it would submit
+  return '';
+}
+"""
+
+
+def press_dropdown_key(locator, key):
+    """Press Space or ArrowDown on a dropdown button to open its list, after checking the focused element IS that
+    dropdown button (not a text box, not a submit button). Enter is never allowed here."""
+    if key not in DROPDOWN_KEYS:
+        raise GuardError(f"refused to press {key} on a dropdown (only Space or ArrowDown)")
+    check(element_text(locator), "dropdown")
+    try:
+        reason = locator.evaluate(DROPDOWN_KEY_JS, timeout=5000)
+    except Exception:
+        reason = "could not check the focused element"
+    if reason:
+        raise GuardError(f"refused to press {key} ({reason})")
+    locator.press(key, timeout=5000)
 
 
 def element_text(locator):

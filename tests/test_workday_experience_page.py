@@ -77,6 +77,13 @@ class FakeMyExperience(unittest.TestCase):
         self.assertEqual(S["degree"], "Bachelor's Degree")
         d = next(a for a in answers if a["label"].endswith("Degree"))
         self.assertTrue(d["guess"])
+        # it's a CLICK-only dropdown (with Workday's search marker but no box to type in): clicked open and an
+        # option clicked, never typed in and no Enter
+        self.assertEqual(T2["keys"].get("degree"), None)
+        self.assertEqual(T2["picks"]["degree"], 1)
+        self.assertLessEqual(T2["opens"]["degree"], 2)  # once to read the options, once to pick
+        for other in ("moreColleges", "howManyColleges"):  # other click dropdowns: no typing either
+            self.assertIsNone(T2["keys"].get(other))
         # "more than one college?" -> No; "how many?" -> 1
         self.assertEqual((S["moreColleges"], S["howManyColleges"]), ("No", "1"))
         self.assertNotIn("Computer and Information Sciences", out)  # values are never printed
