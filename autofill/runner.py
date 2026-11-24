@@ -1,5 +1,4 @@
 """python applyme.py open N: fill the top N unapplied roles in the ApplyMe Chrome window, stopping BEFORE submit."""
-import json
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -8,8 +7,8 @@ from urllib.parse import urlsplit
 import budget
 import db
 import fetch
-from autofill import browser, engine, forms, greenhouse
-from autofill.guard import GuardError, safe_click
+from autofill import browser, engine, forms, greenhouse, workday
+from autofill.guard import GuardError
 
 ACTIVE = ("new", "saved", "ready_to_review")
 
@@ -40,7 +39,7 @@ def form_url(site, url):
     return None
 
 
-def pick_roles(con, cfg, n, refill=False, include_unsupported=False):
+def pick_roles(con, cfg, n, refill=False, include_unsupported=False, only_id=None):
     sites = set(cfg.get("autofill", {}).get("sites", ["greenhouse", "lever", "ashby"]))
     hours = cfg.get("autofill", {}).get("refill_after_hours", 24)
     since = (datetime.now() - timedelta(hours=hours)).isoformat()
@@ -51,6 +50,10 @@ def pick_roles(con, cfg, n, refill=False, include_unsupported=False):
         WHERE p.in_scope=1 AND p.active=1 AND a.status IN ({",".join("?" * len(ACTIVE))})
         ORDER BY best DESC, p.date_posted DESC""", ACTIVE).fetchall()
     chosen, skipped = [], []
+    if only_id:
+        rows = [r for r in rows if r["id"] == only_id]
+        if not rows:
+            print(f"#{only_id} is not an open, in-scope, unapplied role.")
     for r in rows:
         if len(chosen) >= n:
             break
@@ -77,27 +80,85 @@ def make_ask(tab_label):
             print(f"   {i}. {o[:100]}")
         if topic in ("GPA", "salary"):
             print("   (this answer is NOT saved anywhere)")
-        hint = "number(s) like 1 or 1,3" if opts else "your answer"
-        try:
-            v = input(f"   Type {hint}, or just press Enter to leave it for yourself in the browser: ").strip()
-        except EOFError:
-            v = ""
-        if not v:
-            return None
-        if opts and re.fullmatch(r"[\d, ]+", v):
-            picked = [opts[int(x) - 1] for x in re.findall(r"\d+", v) if 0 < int(x) <= len(opts)]
-            return picked if q["kind"] == "multi" else (picked[0] if picked else None)
-        return v
+        fmt = expected_format(q, topic)
+        hint = ("number(s) like 1 or 1,3" if q["kind"] == "multi" else "one number") if opts else \
+            (fmt[0] if fmt else "your answer")
+        for attempt in (1, 2):  # a wrong format is re-asked once, then left for you
+            try:
+                v = input(f"   Type {hint}, or just press Enter to leave it for yourself in the browser: ").strip()
+            except EOFError:
+                v = ""
+            if not v:
+                return None
+            value, problem = check_answer(q, v, fmt)
+            if not problem:
+                return value
+            print(f"   That isn't a valid answer here ({problem})." + (" Try once more." if attempt == 1 else ""))
+        print("   Left for you to fill in the browser.")
+        return None
     return ask
+
+
+# What a typed answer must look like, by question. (hint shown to you, pattern). Values are never echoed back.
+DATE_FMT = ("a date like 09/2024, September 2024 or 2024", "DATE")
+FORMATS = [
+    (r"\b(phone|mobile|cell)\b(?!.*\btype\b)", "a 10-digit phone number", r"(\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}"),
+    (r"\be-?mail\b", "an email address", r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}"),
+    (r"\b(zip|postal)\b", "a 5-digit ZIP code", r"\d{5}(-\d{4})?"),
+    (r"\bgpa\b", "a number like 3.2", r"[0-4](\.\d{1,2})?"),
+    (r"\b(expected|desired|minimum) (salary|pay|compensation|wage|hourly rate)\b|\bsalary expectations?\b",
+     "an amount like 25 or $25/hour", r"\$?\s?\d[\d,]*(\.\d+)?(k)?(\s?(/|per)\s?\w+)?"),
+    (r"\b(how many|number of|years of)\b", "a number", r"\d+(\.\d+)?\+?"),
+    (r"\b(start|end|graduation|completion|availability) date\b|^(from|to)\b|\bmonth and year\b", *DATE_FMT),
+    (r"\b(what|which) year\b|\byear (of|you)\b", "a year like 2024", r"(19|20)\d\d"),
+]
+
+
+def expected_format(q, topic=""):
+    """(hint, pattern) for questions with a fixed format; None = free text (any answer)."""
+    if q.get("kind") == "date":
+        return DATE_FMT
+    L = (q.get("label") or "").lower() + (" gpa" if topic == "GPA" else "")
+    for pat, hint, rx in FORMATS:
+        if re.search(pat, L):
+            return hint, rx
+    return None
+
+
+def check_answer(q, v, fmt):
+    """Returns (value, problem). problem is None when the typed answer has a valid format."""
+    opts = q.get("options") or []
+    if opts:
+        nums = re.findall(r"\d+", v)
+        if not re.fullmatch(r"[\d,\s]+", v) or not nums or any(not 0 < int(x) <= len(opts) for x in nums):
+            return None, f"type a number from 1 to {len(opts)}"
+        if q["kind"] != "multi":
+            if len(nums) != 1:
+                return None, "type just one number"
+            return opts[int(nums[0]) - 1], None
+        return [opts[int(x) - 1] for x in nums], None
+    if fmt and fmt[1]:
+        if fmt[1] == "DATE":
+            from autofill.workday import parse_date
+            ok = parse_date(v) and 2000 <= parse_date(v)[1] <= 2040
+        else:
+            ok = re.fullmatch(fmt[1], v, re.I)
+        if not ok:
+            return None, f"expected {fmt[0]}"
+    return v, None
 
 
 def wait_for_ali(msg):
     print(f"\n>>> {msg}")
-    try:
-        v = input(">>> Press Enter when done, or type s to skip this role: ").strip().lower()
-    except EOFError:
-        v = "s"
-    return v != "s"
+    for attempt in (1, 2):  # only Enter or s count; anything else is re-asked once, then treated as s (stop)
+        try:
+            v = input(">>> Press Enter when done, or type s to skip this role: ").strip().lower()
+        except EOFError:
+            v = "s"
+        if v in ("", "s"):
+            return v != "s"
+        print("   Please press just Enter, or type s." if attempt == 1 else "   Stopping this role to be safe.")
+    return False
 
 
 # ------------------------------------------------------------------ one role
@@ -165,13 +226,28 @@ def fill_role(con, cfg, here, page, posting, site, dry_run=False):
     ask = (lambda q, t: None) if dry_run else make_ask(tab)
     answers, cost = engine.plan(con, cfg, here, qs, posting, posting["fit_note"], ask)
     byq = {q["key"]: q for q in qs}
+    prefilled = []
     for a in answers:
         if a["value"] in (None, "", []) or dry_run:
             continue
-        problem = forms.fill(page, byq[a["key"]], a)
+        q = byq[a["key"]]
+        if q["kind"] != "file" and forms.has_value(page, q):  # never re-type a field that already shows a value
+            prefilled.append(q["label"][:50])
+            a["value"], a["source"], a["guess"], a["note"] = None, "already filled", False, "had a value: not touched"
+            continue
+        problem = None
+        for _try in range(2):  # 2 tries max per field, each checked once; then it's left for Ali
+            problem = forms.fill(page, q, a)
+            if not problem:
+                page.wait_for_timeout(300)
+                if q["kind"] in ("file", "checkbox") or forms.has_value(page, q):
+                    break  # it stuck (a reformatted value counts)
+                problem = "the field didn't keep the value"
         if problem:
-            a["note"] = f"{problem} (wanted: {browser._show(a['value'])})"
+            a["note"] = f"{problem} after 2 tries: left for you (wanted: {browser._show(a['value'])})"
             a["value"], a["ask"] = None, True
+    if prefilled:
+        notes.append("already had a value, so ApplyMe didn't touch them (check them): " + ", ".join(prefilled))
     return answers, notes, cost
 
 
@@ -186,8 +262,8 @@ def rank_profile(here):
 
 
 # ------------------------------------------------------------------ the command
-def open_roles(con, cfg, here, n, dry_run=False, refill=False, include_unsupported=False):
-    chosen, skipped = pick_roles(con, cfg, n, refill or dry_run, include_unsupported)
+def open_roles(con, cfg, here, n, dry_run=False, refill=False, include_unsupported=False, only_id=None, watch=False):
+    chosen, skipped = pick_roles(con, cfg, n, refill or dry_run, include_unsupported, only_id)
     if skipped:
         print(f"Skipped {len(skipped)} higher-ranked role(s) on sites autofill doesn't support yet:")
         for r, s in skipped[:10]:
@@ -222,7 +298,14 @@ def open_roles(con, cfg, here, n, dry_run=False, refill=False, include_unsupport
                 print("   opened unfilled (site not supported yet)")
                 continue
             try:
-                answers, notes, cost = fill_role(con, cfg, here, page, posting, site, dry_run)
+                if site == "workday":
+                    answers, notes, cost, review = workday.fill_role(
+                        con, cfg, here, page, posting, rank_profile(here),
+                        (lambda q, t: None) if dry_run else make_ask(f"#{posting['id']} {posting['company_name'][:20]}"),
+                        wait_for_ali, rp, dry_run=dry_run, watch=watch,
+                        debug_path=reports / f"wd_debug_{posting['id']}.jsonl")
+                else:
+                    answers, notes, cost = fill_role(con, cfg, here, page, posting, site, dry_run)
             except budget.BudgetExceeded as e:
                 print(e)
                 break
@@ -230,10 +313,11 @@ def open_roles(con, cfg, here, n, dry_run=False, refill=False, include_unsupport
                 print(f"   stopped: {budget.safe_error(e)}")
                 continue
             total += cost
-            if dry_run:
+            if dry_run:  # labels and status only: values are never printed (they're in the browser box/report)
                 for a in answers:
-                    print(f"   {a['source']:16} {'GUESS ' if a['guess'] else ''}{'YOU ' if a['ask'] else ''}"
-                          f"{a['label'][:60]!r} -> {browser._show(a['value'])[:60] if a['value'] else '-'}")
+                    status = "left for you" if a["ask"] else "guess" if a["guess"] else \
+                        "answered" if a["value"] not in (None, "", []) else "blank"
+                    print(f"   {a['source']:22} {status:13} {a['label'][:70]!r}")
                 for nt in notes:
                     print(f"   note: {nt}")
                 continue

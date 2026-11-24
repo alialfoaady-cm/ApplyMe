@@ -63,6 +63,7 @@ autofill:                              # Phase 4: python applyme.py browser / op
   debug_port: 9222                     # only reachable from this computer
   model: claude-haiku-5-5              # only for questions not answered by profile/form_answers/cache
   why_model: claude-haiku-5-5            # writes "why this company" answers (~$0.001 each + research once per company)
-  sites: [greenhouse, lever, ashby]    # workday comes in Phase 4b
+  sites: [greenhouse, lever, ashby, workday]   # oracle / jobvite: later stages of Phase 4b
+  password_length: 20                  # new career-site accounts (Windows Credential Manager only)
   refill_after_hours: 24
 auto_submit: false                     # must stay false

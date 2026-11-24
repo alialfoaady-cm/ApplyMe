@@ -148,6 +148,25 @@ CREATE TABLE IF NOT EXISTS fill_runs (          -- every autofill of a role
     cost_usd REAL
 );
 
+CREATE TABLE IF NOT EXISTS site_accounts (      -- accounts ApplyMe created. NO password column: passwords live only
+    id INTEGER PRIMARY KEY,                     -- in Windows Credential Manager (hard rule 5)
+    company TEXT,
+    site TEXT,                                  -- workday / oracle / ...
+    host TEXT UNIQUE,                           -- e.g. generalmotors.wd5.myworkdayjobs.com (one account per host)
+    login_email TEXT,
+    created TEXT,
+    email_verified INTEGER DEFAULT 0,
+    last_used TEXT
+);
+
+CREATE TABLE IF NOT EXISTS resume_entries (     -- work history / education copied word for word from resume.pdf
+    sha TEXT PRIMARY KEY,                       -- resume.pdf hash: a new resume means a fresh parse
+    entries_json TEXT,
+    problems_json TEXT,
+    created TEXT,
+    cost_usd REAL
+);
+
 CREATE TABLE IF NOT EXISTS why_answers (        -- researched "why this company" answers, one per role + question
     posting_id INTEGER,
     qkey TEXT,

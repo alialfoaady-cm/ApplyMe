@@ -1,0 +1,71 @@
+<!doctype html>
+<!-- A fake Workday "School or University" search. Like the real one: the list refreshes a moment after typing,
+     matches from the START of the school name (so "Riverton" alone finds nothing), shows 15 options and loads
+     10 more when scrolled. Modes (URL hash):
+       (none)     names like "University of Michigan - Riverton", with Ann Arbor / Flint / Riverton High School nearby
+       #inverted  the school is listed as "Michigan, University of - Riverton"
+       #umd       the school is listed only as "UM-Riverton"
+       #scroll    the search ignores what's typed; the school is about 35th in a long list (needs scrolling)
+       #missing   like #scroll but the school isn't in the 1000-school list at all -->
+<html><head><meta charset="utf-8"><style>
+  [role=listbox] { border: 1px solid #888; max-height: 200px; overflow-y: auto; width: 420px; }
+  [role=option] { height: 20px; line-height: 20px; padding: 0 6px; cursor: pointer; white-space: nowrap; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 2 of 6 My Experience</div>
+<div data-automation-id="education-1">
+  <div data-automation-id="formField-schoolItem"><label for="school">School or University*</label>
+    <div data-automation-id="multiselectInputContainer"><input id="school" data-automation-id="searchBox"></div>
+    <div id="pills"></div></div>
+</div>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {scrolls: 0, rendered: 0, picks: 0, searches: 0};
+const mode = location.hash.slice(1);
+const near = ['Riverton High School', 'Henry Ford College - Riverton, Michigan', 'University of Michigan',
+  'University of Michigan - Ann Arbor', 'University of Michigan - Flint', 'Michigan State University',
+  'Michigan Technological University', 'Wayne State University', 'UM Health-Sparrow School of Nursing'];
+const target = mode === 'inverted' ? 'Michigan, University of - Riverton' : mode === 'umd' ? 'UM-Riverton'
+             : mode === 'missing' ? null : 'University of Michigan - Riverton';
+let all = near.concat(target ? [target] : []);
+for (let i = 1; i <= 990; i++) all.push(`University of Example ${String(i).padStart(3, '0')}`);
+all.sort();
+if (mode === 'scroll') { all = all.filter(x => x !== target); all.splice(35, 0, target); }
+const inp = document.getElementById('school');
+let list = null, results = [], shown = 0, timer = null;
+function draw() {
+  if (!list) { list = document.createElement('div'); list.setAttribute('role', 'listbox'); inp.after(list);
+               list.addEventListener('scroll', () => { T.scrolls++;
+                 if (list.scrollTop + list.clientHeight >= list.scrollHeight - 5) more(); }); }
+  list.innerHTML = '';
+  for (const r of results.slice(0, shown)) {
+    const o = document.createElement('div'); o.setAttribute('role', 'option'); o.textContent = r;
+    o.onclick = () => { T.picks++; document.getElementById('pills').innerHTML = `<div data-automation-id="selectedItem">${r}</div>`;
+                        inp.value = ''; list.remove(); list = null; };
+    list.appendChild(o);
+  }
+  T.rendered = Math.max(T.rendered, shown);
+}
+function more() { if (shown < results.length) { shown += 10; const top = list.scrollTop; draw(); list.scrollTop = top; } }
+inp.addEventListener('input', () => {
+  clearTimeout(timer);
+  timer = setTimeout(() => {   // the list refreshes a moment after typing stops
+    T.searches++;
+    const q = inp.value.toLowerCase();
+    if (!q) { if (list) { list.remove(); list = null; } return; }
+    results = (mode === 'scroll' || mode === 'missing') ? all : all.filter(x => x.toLowerCase().startsWith(q));
+    shown = 15; draw();
+  }, 400);
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && list) { list.remove(); list = null; } });
+document.getElementById('next').onclick = () => {
+  window.SAVED = {school: document.getElementById('pills').textContent, typed: inp.value};
+  if (!document.querySelector('[data-automation-id=selectedItem]')) {
+    if (!document.querySelector('[data-automation-id=errorMessage]'))
+      document.querySelector('[data-automation-id="formField-schoolItem"]').insertAdjacentHTML('beforeend',
+        '<div data-automation-id="errorMessage">Error: required</div>');
+    return;
+  }
+  document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                            '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

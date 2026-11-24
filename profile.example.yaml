@@ -20,7 +20,10 @@ education:
   degree: Bachelor of Science
   major: Computer Science
   college: College of Engineering
-  graduation: May 2029
+  graduation: May 2028
+  start: September 2024       # education From date (forms that take only a year get 2024)
+  end: May 2028            # education To date (year-only boxes get 2028)
+  end_status: Expected     # "(Actual or Expected)" -> Expected
   current_year: Sophomore
   gpa: NEVER_ENTER       # GPA is never entered or stored; the tool pauses if a form requires it
 availability:
@@ -73,6 +76,25 @@ form_answers:
     answer: SELECT_ALL                         # tick every option offered (single-choice: closest, flagged)
   - ask: [referred, referral, employee referral, who referred]
     answer: "No"
+  # Phone fields, on every site. The number itself is `phone:` above; every phone-number field (main, alternate,
+  # secondary, home, work, emergency phone...) gets that same number. Dropdowns here only take an exact or clearly
+  # matching option; otherwise the field is left for you and listed in the double-check box.
+  - phone: device_type
+    ask: [phone device type, phone type, device type, type of phone, phone number type]
+    answer: Mobile
+    fallback: [Cell, Cell Phone, Mobile Phone, Personal Mobile, Mobile/Cell, Cellular]
+  - phone: country_code
+    ask: [country phone code, phone country code, country territory phone code, phone code, country code,
+          dialing code, dial code, calling code]
+    answer: United States of America (+1)     # never any other country (many share +1)
+    fallback: [United States (+1), United States of America, United States, USA (+1), USA, US (+1)]
+  - phone: extension
+    ask: [phone extension, extension, ext]
+    answer: ""                                # always left blank
+  - phone: emergency_contact
+    ask: [emergency contact name, emergency contact relationship, emergency contact first name,
+          emergency contact last name, emergency contact]
+    answer: FROM_PROFILE                      # only from `emergency_contact:` below; if missing, left for you
   # Consent rules (checked in this order). Confirming a FACT about yourself ("I certify...") always pauses.
   - consent: marketing
     ask: [marketing, promotional, promotions, newsletter, newsletters, talent community, special offers, advertising]
@@ -88,3 +110,8 @@ form_answers:
     ask: [privacy, personal data, personal information, data processing, processing of my, process my,
           processing my, my data, my information, gdpr, data protection, retain my, retention, store my, ccpa]
     answer: "Yes"
+
+# Optional: forms only fill emergency-contact name/relationship from here (never guessed).
+# emergency_contact:
+#   name: ""
+#   relationship: ""

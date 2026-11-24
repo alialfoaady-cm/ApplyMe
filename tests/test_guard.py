@@ -17,6 +17,28 @@ class GuardTests(unittest.TestCase):
                      "Sign in with Google", "Add Another", "Apply"):
             check(text, "nav")
 
+    def test_save_and_continue_allowed_submit_refused_every_way(self):
+        from unittest import mock
+        from autofill.guard import safe_click
+        for text in ("Save and Continue", "Save & Continue", "SAVE AND CONTINUE"):
+            check(text, "nav")
+        for text in ("Submit", "Save and Submit", "Review and Submit"):
+            for how in ("click", "force", "js"):
+                loc = mock.Mock()
+                loc.inner_text.return_value = text
+                with self.assertRaises(GuardError):
+                    safe_click(loc, "nav", how=how)
+                loc.click.assert_not_called()
+                loc.evaluate.assert_not_called()
+
+    def test_apply_step_buttons(self):
+        for text in ("Start Your Application", "Continue Your Application", "Continue Application",
+                     "Resume Application", "Apply Manually"):
+            check(text, "nav")
+        for text in ("Autofill with Resume", "Use My Last Application", "Submit Application"):
+            with self.assertRaises(GuardError):
+                check(text, "nav")
+
     def test_nav_must_be_on_list(self):
         for text in ("Delete", "Withdraw", "Autofill with Resume", "Yes", ""):
             with self.assertRaises(GuardError):

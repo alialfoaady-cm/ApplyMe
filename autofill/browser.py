@@ -1,7 +1,7 @@
 """The ApplyMe Chrome window: start it, connect to it, spot sign-in pages and captchas, show the double-check panel.
 
 Chrome (since version 136) refuses automation on your everyday profile, so ApplyMe uses its own profile folder.
-You sign in to Google there once, by hand. Passwords are never typed or stored by this code (hard rule 5).
+You sign in to Google there once, by hand. Career-site passwords: see accounts.py (hard rule 5).
 """
 import html
 import json

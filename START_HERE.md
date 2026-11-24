@@ -53,6 +53,24 @@ One-time setup: run `pip install -r requirements.txt`, then put your key in `.en
 - `python applyme.py approve <#>` lets autofill attach that role's cover letter, after you've read it.
 - `python applyme.py answers` lists saved answers. `python applyme.py answers fix <id> "new answer"` corrects one.
 
+### Workday (Phase 4b)
+- **Accounts:** the first time you apply at a company's Workday site, ApplyMe creates an account there using your profile email.
+  - It makes a new random password and saves it **only** in Windows Credential Manager, as "ApplyMe - <company> (<site>)".
+  - You never type or remember it. Later roles at the same company sign in with it automatically.
+- **When it pauses for you:** Workday's verification email (click the link in Gmail, then press Enter), security checks, and accounts you made yourself earlier.
+- **My Experience page:** your most recent job and your education are copied **word for word** from resume.pdf.
+  - `python applyme.py resume-entries` shows exactly what will be typed.
+- **Disability form:** the name/date signature is always left for you.
+- **Stops on the Review page.** You click Submit.
+- **Watch mode:** add `--watch` to pause on every page.
+- **One role:** `--id 1635` opens just that role.
+
+**Account commands:**
+- `python applyme.py accounts` lists company, login email and date (never passwords).
+- `python applyme.py accounts show "General Motors"` prints that password after asking. Type `cls` afterwards.
+- `python applyme.py accounts set "General Motors"` replaces that saved password with one you type. Typing is hidden, you type it twice, and it goes only to Credential Manager. Use it after a "Forgot password" reset.
+- `python applyme.py accounts export` writes a CSV for a password manager. **Delete it right after importing.**
+
 Close the ApplyMe Chrome window when you're done.
 
 ## Daily use (Phase 1)

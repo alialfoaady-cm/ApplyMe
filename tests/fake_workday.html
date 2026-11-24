@@ -1,0 +1,134 @@
+<!doctype html>
+<!-- A fake Workday "My Information" page that behaves like the real one where it matters for autofill:
+     nested "How did you hear" list, phone-code search list, Country select that redraws the address block and
+     reveals State, postal code / phone number reformatted on blur, a pre-filled First Name, a radio question that
+     hides itself once answered, required-field errors on Save and Continue, then a Review page with Submit.
+     window.T counts every focus / list opening per field so tests can check nothing is re-typed or looped.
+     Add ?stubborn to the URL hash to get a required field that never keeps its value. -->
+<html><head><meta charset="utf-8"><style>
+  body { font: 14px sans-serif; } [data-automation-id^="formField-"] { margin: 6px 0; }
+  [role=listbox] { border: 1px solid #888; background: #fff; } [role=option] { padding: 2px 6px; cursor: pointer; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 1 of 6 My Information</div>
+<div id="page"></div>
+<button data-automation-id="bottom-navigation-next-button" id="next">Save and Continue</button>
+<script>
+const T = window.T = {focus: {}, open: {}, picks: {}};
+const bump = (o, k) => o[k] = (o[k] || 0) + 1;
+const state = {country: '', st: '', pre: 'Jordan', worked: ''};
+const page = document.getElementById('page');
+let list = null;
+function closeList() { if (list) { list.remove(); list = null; } }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+function showList(anchor, items, onPick) {
+  closeList();
+  list = document.createElement('div'); list.setAttribute('role', 'listbox');
+  for (const it of items) {
+    const o = document.createElement('div'); o.setAttribute('role', 'option'); o.textContent = it;
+    o.onclick = () => onPick(it); list.appendChild(o);
+  }
+  anchor.after(list);
+}
+function field(aid, label, inner, req = true) {
+  return `<div data-automation-id="formField-${aid}"><label for="${aid}">${label}${req ? '*' : ''}</label>${inner}</div>`;
+}
+function textField(aid, label, req, reformat) {
+  setTimeout(() => {
+    const i = document.getElementById(aid);
+    i.addEventListener('focus', () => bump(T.focus, aid));
+    if (reformat) i.addEventListener('blur', () => { i.value = reformat(i.value); });
+  });
+  return field(aid, label, `<input id="${aid}" type="text">`, req);
+}
+function selectField(aid, label, opts, get, set) {
+  setTimeout(() => {
+    const b = document.getElementById(aid);
+    b.onclick = () => { bump(T.open, aid); showList(b, opts, v => { bump(T.picks, aid); set(v); b.textContent = v; closeList(); }); };
+  });
+  return field(aid, label, `<button id="${aid}" aria-haspopup="listbox">${get() || 'Select One'}</button>`);
+}
+// Search list with pills; levels = {top: [...], 'Job Board': [...]} for nested lists, or a flat list filtered by typing.
+function comboField(aid, label, levels, filterAll) {
+  setTimeout(() => {
+    const i = document.getElementById(aid), pills = document.getElementById(aid + '-pills');
+    const pick = (v) => {
+      bump(T.picks, aid);
+      if (levels && levels[v]) { showList(i, levels[v], pick); return; }   // nested: next level replaces the list
+      state['pill_' + aid] = v; pills.innerHTML = `<div data-automation-id="selectedItem">${v}</div>`; i.value = ''; closeList();
+    };
+    i.addEventListener('click', () => { bump(T.open, aid); if (levels) showList(i, levels.top, pick); });
+    i.addEventListener('input', () => {
+      const q = i.value.toLowerCase();
+      if (filterAll) showList(i, filterAll.filter(x => x.toLowerCase().includes(q)), pick);
+    });
+  });
+  const kept = state['pill_' + aid] ? `<div data-automation-id="selectedItem">${state['pill_' + aid]}</div>` : '';
+  return field(aid, label, `<div data-automation-id="multiselectInputContainer"><input id="${aid}" data-automation-id="searchBox"></div><div id="${aid}-pills">${kept}</div>`);
+}
+const stubborn = location.hash.includes('stubborn');
+function render() {
+  // The address block is redrawn from scratch whenever Country changes (like Workday). Typed values survive.
+  const keep = {};
+  for (const i of page.querySelectorAll('input[type=text]')) keep[i.id] = i.value;
+  page.innerHTML =
+    comboField('source', 'How Did You Hear About Us?', {top: ['Career Fair', 'Employee Referral', 'Job Board', 'Social Media', 'Other'],
+                                                       'Job Board': ['LinkedIn Jobs', 'Indeed', 'Handshake']}) +
+    (state.worked ? '' : field('candidateIsPreviousWorker', 'Have you previously worked for this company?',
+        '<input type=radio name=w id=wy value=Yes><label for=wy>Yes</label><input type=radio name=w id=wn value=No><label for=wn>No</label>')) +
+    selectField('country', 'Country / Territory', ['Canada', 'United States Minor Outlying Islands', 'United States of America'],
+                () => state.country, v => { state.country = v; setTimeout(render); }) +
+    field('legalName--firstName', 'First Name', `<input id="firstName" type="text" value="${state.pre}">`) +
+    textField('legalName--lastName'.replace('legalName--', ''), 'Last Name', true) +
+    (state.country ? selectField('countryRegion', 'State', ['Michigan', 'Minnesota'], () => state.st, v => state.st = v) : '') +
+    textField('postalCode', 'Postal Code', true, v => /^\d{5}$/.test(v) ? v + '-0000' : v) +
+    selectField('phoneType', 'Phone Device Type', ['Home', 'Mobile', 'Work'], () => state.pt, v => state.pt = v) +
+    comboField('countryPhoneCode', 'Country / Territory Phone Code', null,
+               ['Albania (+355)', 'American Samoa (+1)', 'Canada (+1)', 'United States Minor Outlying Islands (+1)', 'United States of America (+1)']) +
+    textField('phoneNumber', 'Phone Number', true, v => { const d = v.replace(/\D/g, '').slice(-10);
+                                                            return d.length === 10 ? `(${d.slice(0,3)}) ${d.slice(3,6)}-${d.slice(6)}` : v; }) +
+    textField('extension', 'Phone Extension', false) +
+    (stubborn ? textField('addressLine1', 'Address Line 1', true, () => '') : '');
+  setTimeout(() => {
+    for (const [k, v] of Object.entries(keep)) { const i = document.getElementById(k); if (i && v) i.value = v; }
+    document.getElementById('firstName').addEventListener('focus', () => bump(T.focus, 'firstName'));
+    for (const r of page.querySelectorAll('input[name=w]')) r.addEventListener('change', () => { state.worked = r.value; setTimeout(render, 50); });
+  });
+}
+render();
+// #overlay: like real Workday, an invisible click layer covers the button (a plain click on the button is blocked);
+//           the header also has a "Continue" button that must never be clicked.
+// #footer:  the newer Workday button id (pageFooterNextButton).
+// #frozen:  Save and Continue never responds; the page shows an alert that includes the (fake) phone number.
+const nextBtn = document.getElementById('next');
+T.header = 0; T.saveClicks = 0;
+if (location.hash.includes('overlay')) {
+  document.body.insertAdjacentHTML('afterbegin', '<header><button onclick="T.header++">Continue</button></header>');
+  const wrap = document.createElement('div'); wrap.style.position = 'relative'; wrap.style.display = 'inline-block';
+  nextBtn.before(wrap); wrap.appendChild(nextBtn);
+  wrap.insertAdjacentHTML('beforeend', '<div data-automation-id="click_filter" aria-label="Save and Continue" ' +
+    'style="position:absolute;inset:0;z-index:5"></div>');
+  wrap.lastChild.onclick = () => nextBtn.click();
+}
+if (location.hash.includes('footer')) nextBtn.setAttribute('data-automation-id', 'pageFooterNextButton');
+if (location.hash.includes('frozen')) {
+  nextBtn.insertAdjacentHTML('afterend',
+    '<div role="alert">We could not save your information. Call (555) 010-0100 for help.</div>');
+}
+nextBtn.onclick = () => {
+  T.saveClicks++;
+  if (location.hash.includes('frozen')) return;
+  for (const e of document.querySelectorAll('[data-automation-id="errorMessage"]')) e.remove();
+  let bad = 0;
+  for (const c of page.querySelectorAll('[data-automation-id^="formField-"]')) {
+    if (!c.querySelector('label').textContent.endsWith('*')) continue;
+    const btn = c.querySelector('button'), inp = c.querySelector('input[type=text], input:not([type])');
+    const ok = c.querySelector('[data-automation-id="selectedItem"]') || (btn && btn.textContent !== 'Select One')
+            || [...c.querySelectorAll('input[type=radio]')].some(r => r.checked)
+            || (!c.querySelector('[data-automation-id="searchBox"]') && inp && inp.value.trim());
+    if (!ok) { bad++; c.insertAdjacentHTML('beforeend', '<div data-automation-id="errorMessage">Error: required</div>');
+               c.querySelectorAll('input, button').forEach(x => x.setAttribute('aria-invalid', 'true')); }
+  }
+  if (!bad) document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                                      '<button data-automation-id="bottom-navigation-next-button">Submit</button>';
+};
+</script></body></html>

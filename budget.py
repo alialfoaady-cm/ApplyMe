@@ -47,7 +47,43 @@ def client():
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise NoApiKey("No API key found. Put ANTHROPIC_API_KEY=... in the .env file (see START_HERE.md).")
     import anthropic
-    return anthropic.Anthropic(max_retries=2, timeout=120)
+    return _Guarded(anthropic.Anthropic(max_retries=2, timeout=120))
+
+
+# ------------------------------------------------------------------ passwords never go to Claude (hard rule 5)
+# Site passwords in use during this run are registered here (memory only). Every request is checked before it's sent.
+SECRETS = set()
+
+
+class SecretInRequest(Exception):
+    pass
+
+
+def assert_clean(payload):
+    import json
+    text = json.dumps(payload, default=str)
+    for s in SECRETS:
+        if s and s in text:
+            raise SecretInRequest("Refused to send a request to Claude: it contained a site password.")
+
+
+class _Messages:
+    def __init__(self, real):
+        self._real = real
+
+    def create(self, **kw):
+        assert_clean(kw)
+        return self._real.create(**kw)
+
+
+class _Guarded:
+    """The Anthropic client, with every messages.create checked for passwords first."""
+    def __init__(self, real):
+        self._real = real
+        self.messages = _Messages(real.messages)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
 
 
 def price(model):

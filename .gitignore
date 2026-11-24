@@ -15,3 +15,5 @@ resume.pdf
 resume_source.docx
 *.docx
 .claude/settings.local.json
+accounts_export*.csv
+*.db-journal

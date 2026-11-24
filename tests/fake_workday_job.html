@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- A fake Workday job page. Default (#draft): "Continue Your Application" (you have a draft), covered by Workday's
+     click layer like the real one; it opens the draft at step 2 (My Experience). #start: "Start Your Application"
+     opens the pop-up with Autofill with Resume / Apply Manually / Use My Last Application. #both: both buttons
+     (the draft must win). The header has its own "Apply" button that must never be clicked. -->
+<html><head><meta charset="utf-8"><style>
+  .w { position: relative; display: inline-block; } .w div { position: absolute; inset: 0; z-index: 5; }
+  [role=dialog] { border: 2px solid #333; padding: 10px; margin: 10px; }
+</style></head><body>
+<header><button id="hdr">Apply</button> <button>Sign In</button></header>
+<h2>Software Engineering Intern (fake)</h2>
+<div id="buttons"></div>
+<script>
+const go = (page, via) => { location.href = page + '?via=' + via; };
+const mode = location.hash.slice(1) || 'draft';
+document.getElementById('hdr').onclick = () => go('fake_workday.html', 'header');
+const wrap = (aid, text) => `<span class="w"><a role="button" data-automation-id="${aid}" href="javascript:void 0" id="${text.split(' ')[0]}">${text}</a>` +
+  `<div data-automation-id="click_filter" aria-label="${text}"></div></span> `;
+const b = document.getElementById('buttons');
+if (mode === 'start' || mode === 'both') b.innerHTML += wrap('adventureButton', 'Start Your Application');
+if (mode === 'draft' || mode === 'both') b.innerHTML += wrap(mode === 'both' ? 'continueButton' : 'adventureButton', 'Continue Your Application');
+for (const w of document.querySelectorAll('.w')) {
+  const a = w.querySelector('a'), layer = w.querySelector('div');
+  layer.onclick = () => a.click();
+  a.onclick = () => {
+    if (a.id === 'Continue') return go('fake_workday_experience.html', 'continue');
+    b.insertAdjacentHTML('afterend', '<div role="dialog"><h3>Start Your Application</h3>' +
+      '<button data-automation-id="autofillWithResume">Autofill with Resume</button> ' +
+      '<button data-automation-id="applyManually">Apply Manually</button> ' +
+      '<button data-automation-id="useMyLastApplication">Use My Last Application</button></div>');
+    document.querySelector('[data-automation-id=autofillWithResume]').onclick = () => go('fake_workday.html', 'autofill');
+    document.querySelector('[data-automation-id=useMyLastApplication]').onclick = () => go('fake_workday.html', 'last');
+    document.querySelector('[data-automation-id=applyManually]').onclick = () => go('fake_workday.html', 'manual');
+  };
+}
+</script></body></html>

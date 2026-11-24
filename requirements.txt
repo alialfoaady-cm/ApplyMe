@@ -4,3 +4,4 @@ anthropic
 pypdf
 fpdf2
 playwright
+keyring

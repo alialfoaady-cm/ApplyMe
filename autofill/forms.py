@@ -54,6 +54,7 @@ EXTRACT_JS = r"""
     if (done.has(e)) continue;
     const t = (e.type || '').toLowerCase();
     if (['hidden', 'submit', 'button', 'search', 'image', 'reset'].includes(t)) continue;
+    if (t === 'password' || /password/i.test(e.getAttribute('autocomplete') || '')) continue;  // never read or sent
     if (/captcha/i.test(e.name || '') || /captcha/i.test(e.id || '')) continue;
     if (e.closest('.ashby-application-form-autofill-pane, .iti__dropdown-content')) continue;  // skip "autofill from resume"
     if (e.getAttribute('aria-hidden') === 'true' || /requiredInput/.test(e.className)) continue;  // hidden helper inputs
@@ -108,6 +109,30 @@ def _norm(s):
     return engine.norm(s)
 
 
+# Whether a question already shows an answer (never the answer itself).
+HAS_VALUE_JS = r"""
+(els) => els.some(e => {
+  const t = (e.type || '').toLowerCase();
+  if (t === 'radio' || t === 'checkbox') return e.checked;
+  if (t === 'file') return e.files && e.files.length > 0;
+  if (e.tagName === 'SELECT') return e.value !== '';
+  if (e.getAttribute('role') === 'combobox') {
+    const c = e.closest('.select, .select-shell, .field-wrapper, [class*="container"]') || e.parentElement;
+    return !!(c && c.querySelector('.select__single-value, .select__multi-value, [class*="singleValue"], [class*="multiValue"]'))
+           || (/location/i.test(e.id || '') && !!e.value.trim());
+  }
+  return !!(e.value || '').trim();
+})
+"""
+
+
+def has_value(page, q):
+    try:
+        return bool(el(page, q["key"]).evaluate_all(HAS_VALUE_JS))
+    except Exception:
+        return False
+
+
 # ------------------------------------------------------------------ dropdowns that are really search boxes
 OPTION_SEL = ".select__option, [role=option]:visible"
 
@@ -126,11 +151,25 @@ def read_combo_options(page, key):
     return opts
 
 
-def choose_combo(page, key, value, search=None):
-    """Type into a searchable dropdown to filter it, then click the matching option."""
+def choose_combo(page, key, value, search=None, label=""):
+    """Type into a searchable dropdown to filter it, then click the matching option. Low-risk lists ("how did you
+    hear") are opened without typing and get the closest reasonable option."""
     box = el(page, key).first
     box.click()
-    box.press_sequentially((search or value)[:40], delay=15)
+    if engine.is_source_q({"label": label}):
+        try:
+            page.wait_for_selector(OPTION_SEL, timeout=4000)
+        except Exception:
+            page.keyboard.press("Escape")
+            return None
+        texts = [t.strip() for t in page.locator(OPTION_SEL).all_inner_texts()]
+        pick = engine.source_pick(texts)
+        if not pick:
+            page.keyboard.press("Escape")
+            return None
+        safe_click(page.locator(OPTION_SEL).nth(texts.index(pick)), "option", pick)
+        return f"{pick} (closest)"
+    box.press_sequentially((search or engine.search_text(value))[:40], delay=15)
     try:
         page.wait_for_selector(OPTION_SEL, timeout=6000)
     except Exception:
@@ -141,7 +180,14 @@ def choose_combo(page, key, value, search=None):
     if not texts or (len(texts) == 1 and re.match(r"no (options|results)", texts[0], re.I)):
         page.keyboard.press("Escape")
         return None
-    pick, exact = engine.pick_option(value, texts)
+    if engine.is_us(value):
+        pick = engine.us_option(texts, [value, engine.search_text(value)])  # the United States only
+        exact = True
+    else:
+        pick, exact = engine.pick_option(value, texts)
+    if pick is None:  # nothing clearly matches: left for Ali
+        page.keyboard.press("Escape")
+        return None
     idx = texts.index(pick)
     safe_click(page.locator(OPTION_SEL).nth(idx), "option", pick)
     return pick if exact else f"{pick} (closest)"
@@ -159,9 +205,9 @@ def fill(page, q, a):
         elif kind == "select":
             loc.first.select_option(label=v)
         elif kind == "combo":
-            got = choose_combo(page, q["key"], v)
+            got = choose_combo(page, q["key"], v, label=q.get("label", ""))
             if not got:
-                return "could not pick from the list"
+                return "no option clearly matches"
             if "(closest)" in got:
                 a["guess"], a["note"] = True, f"picked {got}"
         elif kind == "school":

@@ -1,0 +1,97 @@
+<!doctype html>
+<!-- A fake Workday "My Experience" page. Work experience has month/year date boxes; education has year-only boxes,
+     "To (Actual or Expected)", a separate Actual/Expected list, a school search list (several Michigan campuses) and
+     a GPA box that must stay empty. Like real Workday, a "display" layer sits on top of every date input, so a plain
+     click on the input is blocked. Add #hang to the URL: the education "To" year box never accepts typing. -->
+<html><head><meta charset="utf-8"><style>
+  body { font: 14px sans-serif; } [data-automation-id^="formField-"] { margin: 6px 0; }
+  [role=listbox] { border: 1px solid #888; background: #fff; } [role=option] { padding: 2px 6px; cursor: pointer; }
+  .d { position: relative; display: inline-block; width: 50px; height: 22px; }
+  .d input { width: 46px; height: 18px; }
+  .d div { position: absolute; inset: 0; background: #eef; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 2 of 6 My Experience</div>
+<div id="page"></div>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {focus: {}, picks: {}};
+const bump = (o, k) => o[k] = (o[k] || 0) + 1;
+let list = null;
+function closeList() { if (list) { list.remove(); list = null; } }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+function showList(anchor, items, onPick) {
+  closeList();
+  list = document.createElement('div'); list.setAttribute('role', 'listbox');
+  for (const it of items) {
+    const o = document.createElement('div'); o.setAttribute('role', 'option'); o.textContent = it;
+    o.onclick = () => onPick(it); list.appendChild(o);
+  }
+  anchor.after(list);
+}
+const field = (aid, label, inner, req = true) =>
+  `<div data-automation-id="formField-${aid}"><label for="${aid}">${label}${req ? '*' : ''}</label>${inner}</div>`;
+const text = (aid, label, req) => field(aid, label, `<input id="${aid}" type="text">`, req);
+const seg = (id, part, ph) => `<span class="d"><input id="${id}-${part}" data-automation-id="dateSection${part}-input">` +
+  `<div data-automation-id="dateSection${part}-display" data-for="${id}-${part}">${ph}</div></span>`;
+const date = (aid, label, monthToo, req = true) =>
+  field(aid, label, `<div data-automation-id="dateSectionWrapper">${monthToo ? seg(aid, 'Month', 'MM') : ''}${seg(aid, 'Year', 'YYYY')}</div>`, req);
+const select = (aid, label, opts, req = true) => {
+  setTimeout(() => { const b = document.getElementById(aid);
+    b.onclick = () => showList(b, opts, v => { bump(T.picks, aid); b.textContent = v; closeList(); }); });
+  return field(aid, label, `<button id="${aid}" aria-haspopup="listbox">Select One</button>`, req);
+};
+const combo = (aid, label, all, req = true) => {
+  setTimeout(() => { const i = document.getElementById(aid), pills = document.getElementById(aid + '-pills');
+    i.addEventListener('input', () => { const q = i.value.toLowerCase();
+      showList(i, all.filter(x => x.toLowerCase().includes(q)), v => { bump(T.picks, aid);
+        pills.innerHTML = `<div data-automation-id="selectedItem">${v}</div>`; i.value = ''; closeList(); }); }); });
+  return field(aid, label, `<div data-automation-id="multiselectInputContainer"><input id="${aid}" data-automation-id="searchBox"></div><div id="${aid}-pills"></div>`, req);
+};
+const eduMonth = location.hash.includes('edumonth');  // #edumonth: education boxes need a month too
+document.getElementById('page').innerHTML =
+  '<h3>Work Experience</h3><div data-automation-id="workExperience-1">' +
+    text('jobTitle', 'Job Title', true) + text('companyName', 'Company', true) + text('location', 'Location', false) +
+    field('currentlyWorkHere', 'I currently work here', '<input type="checkbox" id="cwh"><label for="cwh">I currently work here</label>', false) +
+    date('startDate', 'From', true) + date('endDate', 'To', true) +
+    field('roleDescription', 'Role Description', '<textarea id="roleDescription"></textarea>', false) +
+  '</div><h3>Education</h3><div data-automation-id="education-1">' +
+    combo('schoolItem', 'School or University', ['University of Michigan', 'University of Michigan - Flint',
+          'University of Michigan - Riverton', 'Henry Ford College', 'Riverton High School']) +
+    select('degree', 'Degree', ["Associate's Degree", 'Bachelor of Arts', 'Bachelor of Science', "Master's Degree"]) +
+    combo('fieldOfStudy', 'Field of Study', ['Computer Engineering', 'Computer Science', 'Data Science'], false) +
+    text('gradeAverage', 'Overall Result (GPA)', false) +
+    date('firstYearAttended', 'From', eduMonth, true) + date('lastYearAttended', 'To (Actual or Expected)', eduMonth, true) +
+    select('degreeStatus', 'Is this date Actual or Expected?', ['Actual', 'Expected'], false) +
+  '</div>';
+// The display layer covers the input (a plain click on the input is blocked); clicking it focuses the input.
+for (const d of document.querySelectorAll('[data-for]')) {
+  const i = document.getElementById(d.dataset.for);
+  d.onclick = () => i.focus();
+  i.addEventListener('focus', () => bump(T.focus, i.id));
+  i.addEventListener('input', () => { d.textContent = i.value; });
+}
+if (location.hash.includes('hang')) {  // clicking the box makes its input vanish and never come back: typing would wait forever
+  const i = document.getElementById('lastYearAttended-Year');
+  document.querySelector('[data-for="lastYearAttended-Year"]').onclick = () => i.remove();
+}
+for (const id of ['jobTitle', 'companyName', 'gradeAverage'])
+  document.getElementById(id).addEventListener('focus', () => bump(T.focus, id));
+document.getElementById('next').onclick = () => {
+  const S = window.SAVED = {};  // what was entered, kept for the test after the page changes
+  for (const i of document.querySelectorAll('#page input:not([type=checkbox]), #page textarea')) S[i.id] = i.value;
+  for (const b of document.querySelectorAll('#page button')) S[b.id] = b.textContent;
+  for (const p of document.querySelectorAll('[id$="-pills"]')) S[p.id] = p.textContent;
+  S.cwh = document.getElementById('cwh').checked;
+  for (const e of document.querySelectorAll('[data-automation-id="errorMessage"]')) e.remove();
+  let bad = 0;
+  for (const c of document.querySelectorAll('[data-automation-id^="formField-"]')) {
+    if (!c.querySelector('label').textContent.endsWith('*')) continue;
+    const btn = c.querySelector('button'), ins = [...c.querySelectorAll('input:not([type=checkbox]):not([data-automation-id=searchBox])')];
+    const ok = c.querySelector('[data-automation-id="selectedItem"]') || (btn && btn.textContent !== 'Select One')
+            || (ins.length && ins.every(i => i.value.trim()));
+    if (!ok) { bad++; c.insertAdjacentHTML('beforeend', '<div data-automation-id="errorMessage">Error: required</div>'); }
+  }
+  if (!bad) document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                                      '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

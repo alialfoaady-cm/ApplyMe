@@ -11,7 +11,13 @@ Commands (run in this folder):
     python applyme.py spend               show how much of the API budget is used
     python applyme.py browser             start the ApplyMe Chrome window (sign in to Google there once)
     python applyme.py open 5              fill the top 5 unapplied roles in Chrome tabs, STOPPING BEFORE SUBMIT
-                                          options: --dry-run (just show the answers), --refill, --include-unsupported
+                                          options: --dry-run (just show the answers), --refill, --include-unsupported,
+                                          --id 1635 (only that role), --watch (pause on every Workday page)
+    python applyme.py accounts            list career-site accounts ApplyMe created (no passwords shown)
+                                          accounts show "General Motors"   print one password (asks first)
+                                          accounts set "General Motors"    replace a saved password (hidden typing)
+                                          accounts export                 CSV for a password manager (delete it!)
+    python applyme.py resume-entries      show the work history / education autofill copies from resume.pdf
     python applyme.py approve 123         approve the cover-letter draft of #123 so autofill may attach it
     python applyme.py answers             list saved form answers; answers fix 7 "new answer" corrects #7
     python applyme.py verify              re-check which companies in companies.txt have a public job feed
@@ -282,8 +288,23 @@ def main():
     elif cmd == "open":
         from autofill import runner
         n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 5
-        runner.open_roles(con, cfg, HERE, n, dry_run="--dry-run" in args, refill="--refill" in args,
-                          include_unsupported="--include-unsupported" in args)
+        only = int(args[args.index("--id") + 1]) if "--id" in args and args.index("--id") + 1 < len(args) else None
+        runner.open_roles(con, cfg, HERE, n, dry_run="--dry-run" in args, refill="--refill" in args or bool(only),
+                          include_unsupported="--include-unsupported" in args, only_id=only,
+                          watch="--watch" in args)
+    elif cmd == "accounts":
+        from autofill import accounts
+        if len(args) >= 3 and args[1] == "show":
+            accounts.cmd_show(con, " ".join(args[2:]))
+        elif len(args) >= 3 and args[1] == "set":
+            accounts.cmd_set(con, " ".join(args[2:]))
+        elif len(args) >= 2 and args[1] == "export":
+            accounts.cmd_export(con, HERE)
+        else:
+            accounts.cmd_list(con)
+    elif cmd == "resume-entries":
+        from autofill import resume_entries
+        resume_entries.cmd_show(con, cfg, HERE)
     elif cmd == "approve" and len(args) >= 2 and args[1].isdigit():
         row = con.execute("SELECT cover_letter_path FROM applications WHERE posting_id=?", (int(args[1]),)).fetchone()
         if not row or not row["cover_letter_path"]:

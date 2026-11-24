@@ -12,7 +12,12 @@ import re
 DENIED = re.compile(r"\b(submit|submitting|send|finish|finalize|complete|confirm|done|sign and)\b", re.I)
 NAV_ALLOWED = {"apply", "apply now", "apply for this job", "apply manually", "next", "continue", "save and continue",
                "add", "add another", "upload", "continue with google", "sign in with google", "log in with google",
-               "login with google"}
+               "login with google",
+               # Phase 4b (Workday): account + cookie banner. Passwords come from Windows Credential Manager.
+               "create account", "sign in", "accept cookies",
+               # the Apply step on Workday job pages, for a new application or a saved draft
+               "start your application", "start application", "continue your application", "continue application",
+               "resume application", "resume your application"}
 
 
 class GuardError(Exception):
@@ -20,7 +25,7 @@ class GuardError(Exception):
 
 
 def _norm(text):
-    return " ".join((text or "").replace("→", " ").split()).strip(" .:*>").lower()
+    return " ".join((text or "").replace("→", " ").replace("&", " and ").split()).strip(" .:*>").lower()
 
 
 def check(text, purpose, chosen=None):
@@ -50,6 +55,13 @@ def element_text(locator):
     return ""
 
 
-def safe_click(locator, purpose, chosen=None):
+def safe_click(locator, purpose, chosen=None, how="click", timeout=None):
+    """The text check always runs first, whatever the way of clicking:
+    how='click' a normal mouse click, 'force' a mouse click without waiting for the page to settle, 'js' the element's own click() (when an invisible layer swallows the mouse)."""
     check(element_text(locator), purpose, chosen)
-    locator.click()
+    if how == "js":
+        locator.evaluate("e => e.click()")
+    elif how == "force":
+        locator.click(force=True, timeout=timeout or 5000)
+    else:
+        locator.click(timeout=timeout) if timeout else locator.click()

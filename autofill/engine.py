@@ -83,12 +83,162 @@ def pick_option(value, options):
         for o in options:
             if norm(o) == year.group(0):
                 return o, True
-    for o in options:  # "Yes" vs "Yes, I am authorized..."
-        no = norm(o)
-        if no.startswith(v + " ") or (len(v) > 3 and (v in no.split(" ") or no.startswith(v))):
-            return o, True
-    scored = sorted(options, key=lambda o: difflib.SequenceMatcher(None, v, norm(o)).ratio(), reverse=True)
-    return scored[0], False
+    starts = [o for o in options  # "Yes" vs "Yes, I am authorized..."; shortest first, so "United States" picks
+              if norm(o).startswith(v + " ")  # "United States of America", not "...Minor Outlying Islands"
+              or (len(v) > 3 and (v in norm(o).split(" ") or norm(o).startswith(v)))]
+    if starts:
+        return min(starts, key=len), True
+    # No exact match: accept only a CLEARLY matching option (flagged as a guess). Anything else returns
+    # (None, False) and the field is left for Ali. (A loose "closest" once turned a phone number into Albania.)
+    close = [o for o in options if _close(v, o)]
+    if close:
+        return max(close, key=lambda o: difflib.SequenceMatcher(None, v, norm(o)).ratio()), False
+    return None, False
+
+
+def _close(v, o):
+    """Clearly matching: nearly the same text, or every real word of one is in the other ("Bachelor's" ~
+    "Bachelor of Science", "Online job board" ~ "Job Board")."""
+    no = norm(o)
+    if not v or not no:
+        return False
+    if difflib.SequenceMatcher(None, v, no).ratio() >= 0.8:
+        return True
+    vw, ow = {w for w in v.split() if len(w) >= 3}, {w for w in no.split() if len(w) >= 3}
+    return bool(vw) and bool(ow) and (vw <= ow or ow <= vw)
+
+
+US_BAD = re.compile(r"minor outlying|virgin islands|samoa|guam|puerto rico|mariana", re.I)
+
+
+def us_option(options, prefer=()):
+    """The United States option and nothing else: exact preferred texts first, then the one option that names the
+    United States/USA (never Minor Outlying Islands, Virgin Islands, or another +1 country). None if unclear."""
+    for want in prefer:
+        for o in options:
+            if norm(o) == norm(want):
+                return o
+    us = [o for o in options if re.search(r"\bunited states\b|\busa\b|^us\b", norm(o)) and not US_BAD.search(o)]
+    return us[0] if len(us) == 1 else None
+
+
+# Low-risk lists ("how did you hear about us", referral source): a wrong pick costs nothing, so take the closest
+# reasonable option in this order, and always show it in the double-check box. Never a referral/employee/event
+# option (that would claim something that didn't happen).
+SOURCE_Q_RE = re.compile(r"how did you (hear|learn|find)|where did you (hear|find|see|learn)|hear(d)? about|"
+                         r"learn(ed)? about (this|us|the)|referral source|how you heard|^source$|candidate source|"
+                         r"source of (application|applicant|candidate)", re.I)
+SOURCE_PREFS = [r"job ?boards?|online|internet|job (site|search|posting)|indeed|handshake|glassdoor|ziprecruiter|"
+                r"simplify|job aggregator",
+                r"company('?s)? (web ?site|careers?)|careers? (site|page|web ?site)|corporate (web ?)?site|web ?site",
+                r"linked ?in",
+                r"\bother\b"]
+SOURCE_NOT = re.compile(r"refer|employee|recruiter|agency|career fair|job fair|event|conference|campus|"
+                        r"university|college|professor|friend|family|former|alumni|rehire|internal|veteran|"
+                        r"newspaper|radio|tv\b|television|magazine|billboard|select one", re.I)
+SOURCE_DEFAULT = "Job Board / Online"
+
+
+def is_source_q(q):
+    return bool(SOURCE_Q_RE.search(norm(q.get("label", "")))) and not is_yes_no(q.get("options"))
+
+
+def source_pick(options):
+    """Closest reasonable 'how did you hear' option: Job Board/Online > Company Website > LinkedIn > Other >
+    first option that isn't a referral/event/etc. None if every option would claim something untrue."""
+    ok = [o for o in options if o and o.strip() and not SOURCE_NOT.search(o)]
+    for pref in SOURCE_PREFS:
+        for o in ok:
+            if re.search(pref, o, re.I):
+                return o
+    return ok[0] if ok else None
+
+
+def is_us(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"(the )?(united states( of america)?|usa|us)( 1)?",
+                                                        norm(value)))
+
+
+SCHOOL_Q_RE = re.compile(r"\b(school|university|college|institution)\b")
+SCHOOL_FILLER = {"of", "the", "at", "campus", "in"}
+SCHOOL_GENERIC = {"university", "college", "institute", "state", "school", "community", "technology"}
+
+
+def is_school_q(q):
+    return bool(q) and bool(SCHOOL_Q_RE.search(norm(q.get("label", "")))) and \
+        not re.search(r"\b(high school|degree|field|major|gpa)\b", norm(q.get("label", "")))
+
+
+SCHOOL_OK_EXTRA = SCHOOL_FILLER | {"university", "campus"}  # words an option may have beyond the key words
+
+
+def _school_name_parts(value):
+    """'University of Michigan-Riverton' -> ('University of Michigan', 'Riverton'): the name and the campus."""
+    parts = re.split(r"\s*[-–—,]\s*", str(value).strip(), maxsplit=1)
+    return (parts[0].strip(), parts[1].strip()) if len(parts) == 2 and parts[1].strip() else (str(value).strip(), "")
+
+
+def _initials(name):
+    return "".join(w[0] for w in name.split() if w.lower() not in SCHOOL_FILLER).upper()  # 'UM'
+
+
+def _school_words(s, abbr=None):
+    words = set()
+    for w in norm(s).split():
+        if abbr and w == abbr[0].lower():  # 'UM' -> university michigan
+            words |= abbr[1]
+        elif w not in SCHOOL_FILLER:
+            words.add(w)
+    return words
+
+
+def school_pick(value, options):
+    """An option that clearly means the same school and campus: it has every key word ('michigan', 'riverton';
+    'UM' counts as University of Michigan) in any order or punctuation, and no other real word. So
+    'University of Michigan - Riverton', 'Michigan, University of - Riverton' and 'UM-Riverton' match, while
+    'University of Michigan' (Ann Arbor), '... - Flint', 'Riverton High School' or 'Henry Ford College - Riverton,
+    Michigan' never do. Returns the first match or None."""
+    name, _campus = _school_name_parts(value)
+    abbr = (_initials(name), _school_words(name))
+    want = _school_words(value) - SCHOOL_GENERIC
+    if not want:
+        return None
+    for o in options:
+        have = _school_words(o, abbr)
+        if want <= have and have <= want | SCHOOL_OK_EXTRA | (_school_words(value) & SCHOOL_GENERIC):
+            return o
+    return None
+
+
+def school_searches(value):
+    """What to type into a school search, in order (stops at the first that shows a match). For
+    'University of Michigan-Riverton': 'University of Michigan Riverton', 'University of Michigan - Riverton',
+    'Michigan Riverton', 'UM Riverton', 'UM-Riverton', then the slow build 'University', 'University of',
+    'University of Michigan', and finally 'Riverton' alone."""
+    name, campus = _school_name_parts(value)
+    key = [w for w in name.split() if w.lower() not in SCHOOL_FILLER | SCHOOL_GENERIC]
+    out = []
+    if campus:
+        out += [f"{name} {campus}", f"{name} - {campus}", " ".join(key + [campus])]
+        if len(_initials(name)) >= 2:
+            out += [f"{_initials(name)} {campus}", f"{_initials(name)}-{campus}"]
+    else:
+        out += [name, " ".join(key)]
+    words = name.split()
+    out += [" ".join(words[:i]) for i in range(1, len(words) + 1)]  # the slow build
+    if campus:
+        out.append(campus)
+    seen, res = set(), []
+    for s in out:
+        if s.strip() and s.lower() not in seen:
+            seen.add(s.lower())
+            res.append(s)
+    return res
+
+
+def search_text(value):
+    """What to type into a searchable list: 'United States of America (+1)' -> 'United States of America'."""
+    return re.sub(r"\s*\([^)]*\)", "", str(value)).strip() or str(value)
 
 
 def _yes_no(value, options):
@@ -148,7 +298,6 @@ def _profile_answer(q, p):
     L = norm(q["label"])
     opts = q.get("options") or []
     loc, edu, w, eeo = p.get("location", {}), p.get("education", {}), p.get("work_authorization", {}), p.get("eeo", {})
-    od = p.get("other_defaults", {})
     links = p.get("links", {})
 
     def has(*words):
@@ -164,8 +313,8 @@ def _profile_answer(q, p):
         return f"{p['name']['first']} {p['name']['last']}", True
     if has("email", "e mail"):
         return p.get("email"), True
-    if has("phone", "mobile", "telephone", "cell"):
-        return p.get("phone"), True
+    if PHONE_RE.search(L) or EMERGENCY_RE.search(L):
+        return None  # phone and emergency-contact fields: phone_rule() only
     if has("linkedin"):
         return links.get("linkedin"), True
     if has("github"):
@@ -181,15 +330,27 @@ def _profile_answer(q, p):
         return loc.get("city"), True
     if (L in ("state", "province", "state province", "state or province", "state of residence")
             or (L.startswith("state ") and short)):
-        return pick_option(loc.get("state"), opts) if opts else (loc.get("state"), True)
+        if not opts:
+            return loc.get("state"), True
+        r = pick_option(loc.get("state"), opts)
+        if r[0] is None and STATE_ABBR.get(norm(loc.get("state"))):  # "Michigan" offered as "MI"
+            r = pick_option(STATE_ABBR[norm(loc.get("state"))], opts)
+        return r if r[0] else None
     if has("zip", "postal"):
         return str(loc.get("zip")), True
     if has("country") and (short or has("country of residence")) and not has("countries"):
-        return pick_option("United States", opts) if opts else ("United States", True)
-    if q["kind"] == "school" or has("school", "university", "college", "institution"):
+        if not opts:
+            return "United States", True  # typed into a search list; the US-only pick happens there
+        o = us_option(opts, ["United States of America", "United States", loc.get("country") or ""])
+        return (o, True) if o else None
+    if (q["kind"] == "school" or has("school", "university", "college", "institution")) and \
+            not has("year in school"):
         if has("high school"):
             return None
-        return pick_option(edu.get("school"), opts) if opts else (edu.get("school"), True)
+        if not opts:
+            return edu.get("school"), True
+        o = school_pick(edu.get("school"), opts)  # same key words only: never another campus
+        return (o, norm(o) == norm(edu.get("school"))) if o else None
     if has("graduation", "grad date", "expected to graduate", "graduation date", "anticipated graduation"):
         if opts:
             return pick_option(edu.get("graduation", ""), opts)
@@ -221,10 +382,11 @@ def _profile_answer(q, p):
         return _eeo("other", None, opts)
     if has("pronoun"):
         return pick_option(p.get("pronouns"), opts) if opts else (p.get("pronouns"), True)
-    if has("how did you hear", "how did you learn", "where did you hear", "how did you find", "referral source",
-           "how you heard", "hear about", "learn about this") or L == "source":
-        return pick_option(od.get("how_did_you_hear", "Online job board"), opts) if opts else \
-            (od.get("how_did_you_hear"), True)
+    if is_source_q(q):  # low-risk: closest reasonable option, always flagged for the double-check box
+        if not opts:
+            return SOURCE_DEFAULT, False  # a (nested) search list: the site adapter walks it with source_pick
+        o = source_pick(opts)
+        return (o, False) if o else None
     if has("language", "languages") and q["kind"] == "multi":
         want = [l.split(" ")[0] for l in p.get("languages", [])] + ["Persian"]
         chosen = [o for o in opts if any(norm(w) in norm(o).split(" ") for w in want)]
@@ -339,13 +501,80 @@ def consent_answer(q, p):
     return None
 
 
+# ---------------------------------------------------------------- phone and emergency-contact fields (every site)
+STATE_ABBR = {"michigan": "MI"}
+PHONE_RE = re.compile(r"\b(phone|telephone|mobile|cell|cellphone|extension|ext|dialing code|dial code|calling code)\b")
+EMERGENCY_RE = re.compile(r"\bemergency\b")
+EXT_RE = re.compile(r"\b(extension|ext)\b")
+CODE_RE = re.compile(r"\b(code|dialing|dial|calling|prefix)\b")
+DEVICE_RE = re.compile(r"\b(device|type)\b")
+
+
+def _phone_fa(p, kind):
+    return next((fa for fa in p.get("form_answers", []) if fa.get("phone") == kind), {})
+
+
+def phone_rule(q, p):
+    """Phone and emergency-contact fields, from profile.yaml form_answers (phone: entries).
+    Returns None (not a phone field) or (action, value, exact, note), action = fill | blank | ask."""
+    L, opts = norm(q["label"]), q.get("options") or []
+    emerg = EMERGENCY_RE.search(L)
+    if not (PHONE_RE.search(L) or emerg):
+        return None
+    if is_yes_no(opts) and not CODE_RE.search(L):
+        return None  # e.g. "Do you have a mobile phone? Yes/No"
+    if EXT_RE.search(L):
+        return "blank", None, True, "phone extension: always left blank"
+    if CODE_RE.search(L) and (PHONE_RE.search(L) or "country" in L):
+        fa = _phone_fa(p, "country_code")
+        want = fa.get("answer") or "United States of America (+1)"
+        if not opts:  # a searchable list: typed, then the US-only option is picked by the site adapter
+            return "fill", want, True, "phone country code from your profile"
+        o = us_option(opts, [want] + list(fa.get("fallback", [])))
+        return ("fill", o, True, "phone country code from your profile") if o else \
+            ("ask", None, False, "no clear 'United States (+1)' option: pick it yourself")
+    if DEVICE_RE.search(L):
+        fa = _phone_fa(p, "device_type")
+        want = fa.get("answer") or "Mobile"
+        if not opts:
+            return "fill", want, True, "phone device type from your profile"
+        for cand in [want] + list(fa.get("fallback", [])):
+            o, exact = pick_option(cand, opts)
+            if o and exact:
+                return "fill", o, True, "phone device type from your profile"
+        return "ask", None, False, f"no '{want}' or 'Cell' option: pick it yourself"
+    if emerg and not re.search(r"\b(phone|telephone|mobile|cell|number)\b", L):
+        ec = p.get("emergency_contact") or {}
+        if re.search(r"\brelation", L):
+            v = ec.get("relationship")
+        elif re.search(r"\bfirst\b", L):
+            v = (ec.get("name") or "").split(" ")[0]
+        elif re.search(r"\b(last|surname)\b", L):
+            v = " ".join((ec.get("name") or "").split(" ")[1:])
+        elif re.search(r"\bname\b|^emergency contact$", L):
+            v = ec.get("name")
+        else:
+            v = None
+        if v and opts:
+            v, exact = pick_option(v, opts)
+            if not exact:
+                v = None
+        return ("fill", v, True, "emergency contact from your profile") if v else \
+            ("ask", None, False, "emergency contact: not in your profile, fill it yourself")
+    if opts:
+        return None  # some other phone question with options: the normal rules handle it
+    note = "" if re.fullmatch(r"(phone|phone number|mobile|mobile phone|mobile number|cell|cell phone|telephone|"
+                              r"telephone number)", L) else "same number as your main phone"
+    return "fill", p.get("phone"), True, note
+
+
 # ---------------------------------------------------------------- 2. form_answers
 def form_answer(q, p):
     L = norm(q["label"])
     opts = q.get("options") or []
     floor = start_floor(p)
     for fa in p.get("form_answers", []):
-        if fa.get("consent") or not any(re.search(rf"\b{re.escape(norm(k))}\b", L) for k in fa.get("ask", [])):
+        if fa.get("consent") or fa.get("phone") or not any(re.search(rf"\b{re.escape(norm(k))}\b", L) for k in fa.get("ask", [])):
             continue  # consent entries are handled by consent_answer only
         ans = fa.get("answer")
         if fa.get("earliest"):  # start date
@@ -361,7 +590,7 @@ def form_answer(q, p):
                 if not ok:
                     return None, False, "every option offered is before 2027: you choose"
                 window = p.get("availability", {}).get("preferred_window", "")
-                opt, _ = pick_option(window, ok) if window else (ok[0], False)
+                opt = (pick_option(window, ok)[0] if window else None) or ok[0]  # low-risk: closest, flagged
                 yes = [o for o in ok if norm(o).startswith("yes")]
                 return (yes[0] if yes else opt), False, "single-choice availability: closest to your preferred window"
             return None
@@ -495,7 +724,7 @@ def plan(con, cfg, here, questions, posting, fit_note, ask_fn, use_claude=True):
         if q["kind"] == "file":
             continue  # resume / cover letter handled by the site adapter
         if len(norm(q["label"])) < 2 or (label_count[norm(q["label"])] > 1 and q["kind"] in ("select", "combo", "text")
-                                         and not profile_answer(q, p)):
+                                         and not profile_answer(q, p) and not phone_rule(q, p)):
             # unlabelled, or several fields share one label (e.g. start/end month and year): never guess
             if q.get("required"):
                 add(q, None, "left for you", ask=True, note="unclear field (no label of its own): fill it yourself")
@@ -505,6 +734,16 @@ def plan(con, cfg, here, questions, posting, fit_note, ask_fn, use_claude=True):
         r = consent_answer(q, p)
         if r:
             add(q, r[0], "consent rule", guess=not r[1], note=r[2])
+            continue
+        r = phone_rule(q, p)
+        if r:
+            action, value, exact, note = r
+            if action == "fill" and value not in (None, ""):
+                add(q, value, "profile (phone rules)", guess=not exact, note=note)
+            elif action == "blank":
+                add(q, None, "left blank", note=note)
+            else:
+                add(q, None, "left for you", ask=True, note=note)  # listed in the double-check box
             continue
         topic = ask_ali_topic(q)
         if topic:
@@ -526,7 +765,8 @@ def plan(con, cfg, here, questions, posting, fit_note, ask_fn, use_claude=True):
             continue
         r = profile_answer(q, p)
         if r and r[0] not in (None, "", []):
-            add(q, r[0], "profile", guess=not r[1], note="" if r[1] else "closest option to your profile")
+            add(q, r[0], "profile", guess=not r[1], note="" if r[1] else
+                "closest reasonable option (low-risk question)" if is_source_q(q) else "closest option to your profile")
             continue
         r = form_answer(q, p)
         if r and r[0] in (None, "", []):  # e.g. only 2026 start dates offered
