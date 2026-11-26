@@ -8,11 +8,12 @@ Page structure is read from Workday's data-automation-id markers. A per-page dia
 types only, never values) is written to reports/wd_debug_<#>.jsonl to help fix new page layouts.
 """
 import json
+from datetime import date
 import re
 import time
 from urllib.parse import urlsplit
 
-from autofill import accounts, browser, engine, guard, resume_entries
+from autofill import accounts, browser, engine, gmail, guard, resume_entries
 from autofill.guard import GuardError, safe_click
 from playwright.sync_api import TimeoutError as PWTimeout
 
@@ -60,7 +61,9 @@ HAS_VALUE_JS = r"""
     return false;                      // a search list counts only once an option is picked (typed text doesn't)
   if (btn) { const v = clean(btn.innerText); return !!v && !/^select one$/i.test(v); }
   const boxes = c.querySelectorAll('input[type=radio], input[type=checkbox]');
-  if (boxes.length) return [...boxes].some(b => b.checked);
+  if (boxes.length) return [...boxes].some(b => b.checked || b.getAttribute('aria-checked') === 'true');
+  const custom = c.querySelectorAll('[role=checkbox]');
+  if (custom.length) return [...custom].some(b => b.getAttribute('aria-checked') === 'true');
   const y = c.querySelector('[data-automation-id="dateSectionYear-input"]');
   if (y) return !!clean(y.value);
   if (c.querySelector('input[type=file]'))
@@ -80,6 +83,50 @@ WIDGET_JS = r"""
   const trigger = [...c.querySelectorAll('button[aria-haspopup="listbox"], [role="combobox"]:not(input), [aria-haspopup="listbox"]:not(input)')].some(vis);
   if (trigger && !typable) return 'dropdown';
   return typable ? 'search' : '';
+}
+"""
+
+# The containers of the fields on the page: Workday's formField-* wrappers; newer pages' data-fkit-id wrappers; and
+# any other dropdown question (a "Select One" list button outside those, not in the header/footer/a pop-up), whose
+# nearest group gets a data-applyme-q mark (its button's id) so it can be found again. Returns [element, attr, id].
+MARK_JS = r"""
+() => {
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const FF = '[data-automation-id^="formField-"]';
+  const out = [...document.querySelectorAll(FF)].map(c => [c, 'data-automation-id', c.getAttribute('data-automation-id')]);
+  for (const c of document.querySelectorAll('[data-fkit-id]')) {
+    if (c.closest(FF) || c.querySelector(FF) || c.querySelector('[data-fkit-id]')) continue;
+    if (!c.querySelector('input:not([type=hidden]), textarea, button[aria-haspopup="listbox"]')) continue;
+    out.push([c, 'data-fkit-id', c.getAttribute('data-fkit-id')]);
+  }
+  let i = 0;
+  for (const b of document.querySelectorAll('button[aria-haspopup="listbox"]')) {
+    if (!vis(b) || b.closest(FF) || b.closest('[data-fkit-id]') || b.closest('header, footer, nav, [role="dialog"]')) continue;
+    const g = b.closest('fieldset, [role="group"]') || b.parentElement.parentElement || b.parentElement;
+    if (g.closest(FF) || out.some(([c]) => c === g)) continue;
+    const key = 'q-' + (b.id || ++i);
+    g.setAttribute('data-applyme-q', key);
+    out.push([g, 'data-applyme-q', key]);
+  }
+  return out;
+}
+"""
+
+# A checkbox's / radio's own text: label[for], a wrapping label, aria-labelledby, aria-label, value, the row's text.
+LABEL_OF_JS = r"""
+(r) => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const f = r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`);
+  if (f && clean(f.innerText || f.textContent)) return clean(f.innerText || f.textContent);
+  const w = r.closest('label');
+  if (w && clean(w.innerText)) return clean(w.innerText);
+  const ids = (r.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(i => document.getElementById(i)).filter(Boolean);
+  const byAria = clean(ids.map(e => e.innerText || e.textContent).join(' '));
+  if (byAria) return byAria;
+  if (clean(r.getAttribute('aria-label'))) return clean(r.getAttribute('aria-label'));
+  if (r.value && r.value !== 'on') return clean(r.value);
+  const row = r.parentElement;
+  return row ? clean(row.innerText).slice(0, 120) : '';
 }
 """
 
@@ -108,27 +155,43 @@ READ_JS = r"""
     }
     return '';
   };
-  const labelOf = r => { const l = r.id && document.querySelector(`label[for="${CSS.escape(r.id)}"]`); return clean(l ? l.innerText : r.value); };
-  for (const c of document.querySelectorAll('[data-automation-id^="formField-"]')) {
+  const labelOf = """ + LABEL_OF_JS + r""";
+  const cbsOf = c => { const i = c.querySelectorAll('input[type=checkbox]');   // real boxes, else custom role=checkbox
+                       return i.length ? [...i] : [...c.querySelectorAll('[role=checkbox]')]; };
+  const questionText = c => {   // the question's own text: its label/legend, a label pointing at its control, or
+    const lab = c.querySelector('label, legend');                       // aria-labelledby, else the wrapper's text
+    if (lab && clean(lab.innerText || lab.textContent)) return clean(lab.innerText || lab.textContent);
+    const ctl = c.querySelector('button[aria-haspopup], input:not([type=hidden]), textarea');
+    const byFor = ctl && ctl.id && document.querySelector(`label[for="${CSS.escape(ctl.id)}"]`);
+    if (byFor) return clean(byFor.innerText);
+    const ids = ctl && (ctl.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    const byAria = (ids || []).map(id => document.getElementById(id)).filter(Boolean).map(e => clean(e.innerText))
+                              .filter(x => x && !/^select one$/i.test(x)).join(' ');
+    if (byAria) return byAria;
+    let txt = clean(c.innerText);
+    for (const b of c.querySelectorAll('button, [role=listbox], [role=option]')) txt = txt.replace(clean(b.innerText), ' ');
+    return clean(txt).slice(0, 300) || clean(c.getAttribute('aria-label') || '');
+  };
+  const containers = (""" + MARK_JS + r""")();
+  for (const [c, attr, aid] of containers) {
     if (!vis(c)) continue;
-    const aid = c.getAttribute('data-automation-id');
     seen[aid] = (seen[aid] || 0) + 1;                       // counted exactly like the Python locator does
     if (c.querySelector('input[type=password]')) continue;  // password fields are never read
-    const lab = c.querySelector('label, legend');
-    let label = clean(lab ? (lab.innerText || lab.textContent) : (c.getAttribute('aria-label') || ''));
+    let label = questionText(c);
     const required = /\*\s*$/.test(label) || !!c.querySelector('[aria-required="true"], [required]');
     label = clean(label.replace(/\*+\s*$/, ''));
-    const q = {key: aid + '#' + seen[aid], aid, nth: seen[aid], label, required, section: sectionOf(c),
+    const q = {key: aid + '#' + seen[aid], aid, attr, nth: seen[aid], label, required, section: sectionOf(c),
                options: [], kind: 'text', description: ''};
     if (c.querySelector('[data-automation-id^="dateSection"]')) q.kind = 'date';
     else if (widgetOf(c) === 'dropdown') q.kind = 'select';  // click to open a list, click an option: never typed in
     else if (c.querySelector('[data-uxi-widget-type="selectinput"], [data-automation-id="multiselectInputContainer"], [data-automation-id="searchBox"]')) q.kind = 'combo';
     else if (c.querySelector('button[aria-haspopup="listbox"]')) q.kind = 'select';
     else if (c.querySelector('input[type=radio]')) { q.kind = 'radio'; q.options = [...c.querySelectorAll('input[type=radio]')].map(labelOf); }
-    else if (c.querySelectorAll('input[type=checkbox]').length > 1) { q.kind = 'multi'; q.options = [...c.querySelectorAll('input[type=checkbox]')].map(labelOf); }
+    else if (cbsOf(c).length > 1) { q.kind = 'multi'; q.options = cbsOf(c).map(labelOf); }
     else if (c.querySelector('input[type=checkbox]')) {
       q.kind = 'checkbox';
       const l = labelOf(c.querySelector('input[type=checkbox]'));
+      q.box_label = l;                                   // the sentence right next to the box
       q.description = clean(l + ' ' + clean(c.innerText)).slice(0, 400);
       if (!q.label) q.label = l;
     }
@@ -164,8 +227,15 @@ def step_title(page):
 
 
 def box(page, q):
-    """The field's container, found fresh every time from its stable identity."""
-    return page.locator(AID(q["aid"])).filter(visible=True).nth(q["nth"] - 1)
+    """The field's container, found fresh every time from its stable identity (Workday's formField id, a newer
+    page's data-fkit-id, or the mark ApplyMe puts on other dropdown questions, renewed each time)."""
+    attr = q.get("attr") or "data-automation-id"
+    if attr == "data-applyme-q":
+        try:
+            page.evaluate("() => { (" + MARK_JS + ")(); }")
+        except Exception:
+            pass
+    return page.locator(f'[{attr}="{q["aid"]}"]').filter(visible=True).nth(q["nth"] - 1)
 
 
 def has_value(page, q):
@@ -258,10 +328,12 @@ FIELD_OPTIONS_JS = r"""
   list.setAttribute('data-applyme-list', '1');
   const opts = [...list.querySelectorAll(OPT)].filter(o => vis(o) && !chip(o));
   opts.forEach((o, i) => o.setAttribute('data-applyme-opt', String(i)));
-  const texts = opts.map(o => clean(o.innerText));
-  const loading = !texts.length || texts.some(x => /^loading\b/i.test(x)) ||
+  const texts = opts.map(o => clean(o.innerText) || clean(o.textContent) || clean(o.getAttribute('aria-label')));
+  const real = texts.filter(x => x && !/^select one$/i.test(x));   // rows whose text hasn't arrived yet don't count
+  const empties = texts.filter(x => !x).length;
+  const loading = !real.length || texts.some(x => /^loading\b/i.test(x)) ||
                   !!list.querySelector('[data-automation-id="loadingSpinner"], [aria-busy="true"]') || list.getAttribute('aria-busy') === 'true';
-  return {from, texts, chips, loading};
+  return {from, texts, chips, loading, empties};
 }
 """
 
@@ -279,8 +351,8 @@ def _wait_field_list(page, trig, ms=None):
     """Wait up to ~3 s for this field's own list to appear with its options loaded (not empty, no 'Loading')."""
     end = time.time() + (ms or OPEN_WAIT_MS) / 1000
     r = _read_field_options(trig)
-    while (not r["texts"] or r["loading"]) and time.time() < end:
-        page.wait_for_timeout(250)
+    while (not r["texts"] or r["loading"] or r.get("empties")) and time.time() < end:
+        page.wait_for_timeout(250)  # GM's EEO lists draw the option rows first and their text a moment later
         r = _read_field_options(trig)
     if r["loading"]:
         r = dict(r, texts=[])
@@ -337,7 +409,7 @@ def _open_dropdown(page, q, mem):
     dbg = mem.get("debug")
     if dbg:  # names only: never values
         with open(dbg, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"open_dropdown": q.get("label") or q["aid"], "field": q["aid"], "control": control,
+            f.write(json.dumps({"open_dropdown": _log_name(q), "field": str(q["aid"])[:60], "control": control,
                                 "tries": log, "worked": worked, **mem["last_list"]}) + "\n")
     return r["texts"]
 
@@ -405,10 +477,14 @@ FIELD_NOT_FOUND = "field of study not found in list"
 DEGREE_NOT_FOUND = "no option clearly matches your degree"
 DROPDOWN_NO_MATCH = "no option in the list clearly matches"
 LIST_NOT_OPEN = "the list didn't open"
+YESNO_NO_MATCH = "no clear Yes/No option"
 SCHOOL_NOT_CLEARED = "the search box could not be emptied"
 SCHOOL_BAD_TEXT = "the search box didn't hold exactly the typed search"
-SCHOOL_FINAL = (SCHOOL_NOT_FOUND, FIELD_NOT_FOUND, DEGREE_NOT_FOUND, DROPDOWN_NO_MATCH, LIST_NOT_OPEN, SCHOOL_NOT_CLEARED,
-                SCHOOL_BAD_TEXT)  # the whole list was already checked: never tried again
+CHECKBOX_NOT_VERIFIED = "a box didn't stay checked"
+CHECKBOX_NOT_FOUND = "a chosen box wasn't found on the page"
+SCHOOL_FINAL = (SCHOOL_NOT_FOUND, FIELD_NOT_FOUND, DEGREE_NOT_FOUND, DROPDOWN_NO_MATCH, LIST_NOT_OPEN, YESNO_NO_MATCH,
+                SCHOOL_NOT_CLEARED,
+                SCHOOL_BAD_TEXT, CHECKBOX_NOT_VERIFIED, CHECKBOX_NOT_FOUND)  # fully tried already: never again
 
 SCROLL_LIST_JS = r"""
 (lb) => {  // bring the last loaded option into view: lists that load more when scrolled then load the next batch
@@ -527,9 +603,19 @@ LOG_OPTIONS_RE = re.compile(r"\b(degree|field of study|major|state|province|coun
 NO_LOG_RE = re.compile(r"\b(name|address|street|city|zip|postal|e ?mail|date|signature|number)\b")
 
 
-def _may_log_options(q):
+def _may_log_options(q, texts=None):
+    """Option labels may be logged for Workday's own non-personal lists, or when every label is just Yes / No /
+    Select One."""
+    if texts and all(engine.norm(x) in ("yes", "no", "select one") for x in texts):
+        return True
     L = engine.norm(q.get("label", ""))
     return bool(LOG_OPTIONS_RE.search(L)) and not NO_LOG_RE.search(L)
+
+
+def _log_name(q):
+    """How a field is named in the debug file: its short label for known lists (Degree, State...), otherwise only a
+    short field id (never the question text)."""
+    return q.get("label") if _may_log_options(q) else str(q["aid"])[:40]
 
 
 def _dropdown_choice(q, v, texts, mem):
@@ -548,6 +634,16 @@ def _dropdown_choice(q, v, texts, mem):
         o = engine.school_pick(v, texts)
         return (o, bool(o) and engine.norm(o) == engine.norm(v), f"school matched on its key words: {o}",
                 "same school and campus key words" if o else None)
+    fa = engine.strict_entry(q, p or {})
+    if fa and fa.get("match") in engine.EEO_MATCHES:  # gender / veteran: only the ONE option that clearly means it
+        o = engine.eeo_pick(fa, texts)
+        return o, False, f"EEO answer from your profile ({fa.get('topic')}): check it", \
+            (f"form_answers {fa.get('match')}" if o else None)
+    want = engine.norm(str(v or "")).split(" ")[:1]
+    if want in (["yes"], ["no"]) and engine.is_yes_no(texts):  # high-risk Yes/No: only an option that clearly IS it
+        clear = [o for o in texts if engine.norm(o).split(" ")[:1] == want]
+        o = clear[0] if len(clear) == 1 else None
+        return o, False, "Yes/No answer from your profile: check it", ("clear Yes/No" if o else None)
     o, exact = _choose(v, texts, q)
     rule = None if not o else "low-risk order (Job Board/Online, Company Website, LinkedIn, Other)" \
         if engine.is_source_q(q) else "United States option" if engine.is_us(v) else \
@@ -561,7 +657,7 @@ def _fill_dropdown(page, q, a, mem):
     click the best one (same clear-match rules as everywhere), then check the field shows it. Never types and never
     presses Enter. Every step has the 10 s limit. The outcome goes to the debug file (counts and yes/no; option
     labels only for non-personal lists). Returns a problem string or None."""
-    log = {"dropdown_outcome": q.get("label") or q["aid"], "field": q["aid"], "options_shown": 0, "matched": False,
+    log = {"dropdown_outcome": _log_name(q), "field": str(q["aid"])[:60], "options_shown": 0, "matched": False,
            "matched_entry": None, "option_clicked": False, "field_shows_choice": False, "problem": None}
     try:
         problem = _fill_dropdown_steps(page, q, a, mem, log)
@@ -582,7 +678,7 @@ def _fill_dropdown_steps(page, q, a, mem, log):
     texts = [t for t in _open_dropdown(page, q, mem) if t and not re.match(r"^select one$", t, re.I)]
     log.update(mem.get("last_list") or {})  # which container the options came from, chips ignored (count only)
     log["options_shown"] = len(texts)
-    if _may_log_options(q):
+    if _may_log_options(q, texts):
         log["options"] = texts[:80]
     if not texts:
         _close_list(page)
@@ -599,7 +695,8 @@ def _fill_dropdown_steps(page, q, a, mem, log):
     log.update(matched=bool(pick), matched_entry=entry)
     if not pick:
         _close_list(page)
-        return DROPDOWN_NO_MATCH
+        yes_no = engine.norm(str(a["value"] or "")) in ("yes", "no") and engine.is_yes_no(texts)
+        return YESNO_NO_MATCH if yes_no else DROPDOWN_NO_MATCH
     _click_field_option(page, q, pick, mem)  # inside this field's own list only
     log["option_clicked"] = True
     page.wait_for_timeout(500)
@@ -728,20 +825,28 @@ def _type_segment(c, part, text):
 
 
 def _type_date(page, q, value, mem):
-    """Year-only box: the year. Month + year boxes: both (a missing month is left for Ali). Digits only, no Enter."""
-    my = parse_date(value)
+    """Year-only box: the year. Month + year boxes: both (a missing month is left for Ali). Month + day + year
+    (e.g. the CC-305 date, value MM/DD/YYYY): all three. Digits only, no Enter, 10 s limit per step."""
+    full = re.fullmatch(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*", str(value or ""))
+    day = int(full.group(2)) if full else None
+    my = (int(full.group(1)), int(full.group(3))) if full else parse_date(value)
     if not my:
         return "could not read the date"
     month, year = my
     c = box(page, q)
     has_m, has_y = c.locator(AID("dateSectionMonth-input")).count(), c.locator(AID("dateSectionYear-input")).count()
+    has_d = c.locator(AID("dateSectionDay-input")).count()
     if not has_y:
         return "date field not found"
     if has_m and not month:
         return "this box needs a month too"
+    if has_d and not day:
+        return "this box needs a day too"
     _act(mem, q, "type date")
     if has_m:
         _type_segment(c, "Month", f"{month:02d}")
+    if has_d:
+        _type_segment(c, "Day", f"{day:02d}")
     _type_segment(c, "Year", str(year))
     try:
         c.locator(AID("dateSectionYear-input")).first.evaluate("e => e.blur()")
@@ -775,15 +880,9 @@ def fill(page, q, a, mem):
             else:
                 return "option not found"
         elif k == "checkbox":
-            _act(mem, q, "check")
-            c.locator("input[type=checkbox]").first.check(force=True)
+            return _fill_single_checkbox(page, q, a, mem)
         elif k == "multi":
-            wanted = {engine.norm(x) for x in (v if isinstance(v, list) else [v])}
-            _act(mem, q, "check")
-            for i in range(c.locator("input[type=checkbox]").count()):
-                cb = c.locator("input[type=checkbox]").nth(i)
-                if engine.norm(_label(cb)) in wanted:
-                    cb.check(force=True)
+            return _fill_checkboxes(page, q, a, mem)
     except (GuardError, LoopGuard):
         raise
     except PWTimeout:
@@ -795,9 +894,212 @@ def fill(page, q, a, mem):
     return None
 
 
+def _same(a, b):
+    """Exact label text, spaces tidied ("C" and "C#" stay different, unlike norm())."""
+    return " ".join(str(a).split()).strip(" *") == " ".join(str(b).split()).strip(" *")
+
+
+CB_ATTEMPT_MS = 2000   # one way of ticking a box gives up after 2 s (inside the 10 s step limit)
+CB_RECHECK_MS = 1000   # a ticked box is looked at again 1 s later (some pages untick it)
+CB_TRIES = 2           # tries per box; each try runs the ways in order and stops at the first that verifies
+CB_WAYS = ("label", "input", "square", "space")
+CB_STATE_JS = "e => e.checked === true || e.getAttribute('aria-checked') === 'true'"
+CB_BOXES = "input[type=checkbox]"
+CB_CUSTOM = "[role=checkbox]"
+# Marks the parts of ONE checkbox that may be clicked: its label text, and its small visible square (or, if none,
+# the box's own wrapper). Only parts inside that box's row (never a wrapper holding another checkbox).
+CB_TARGETS_JS = r"""
+(box, tag) => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+                     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  for (const e of document.querySelectorAll('[data-applyme-cb]')) e.removeAttribute('data-applyme-cb');
+  const own = e => e.querySelectorAll('input[type=checkbox], [role=checkbox]').length <= 1;
+  let lab = (box.id && document.querySelector(`label[for="${CSS.escape(box.id)}"]`)) || box.closest('label');
+  if (!lab) { const id = (box.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)[0];
+              lab = id ? document.getElementById(id) : null; }
+  const out = {label: false, square: false};
+  if (lab && lab !== box && vis(lab)) { lab.setAttribute('data-applyme-cb', tag + '-label'); out.label = true; }
+  let sq = null;
+  for (let p = box.parentElement, i = 0; p && i < 3 && own(p) && !sq; p = p.parentElement, i++)
+    sq = [...p.querySelectorAll('*')].find(e => {
+      if (e === box || e.contains(box) || (lab && (e === lab || lab.contains(e) || e.contains(lab)))) return false;
+      const r = e.getBoundingClientRect();
+      return vis(e) && !clean(e.innerText) && r.width >= 6 && r.width <= 40 && r.height >= 6 && r.height <= 40; }) || null;
+  if (!sq) for (let p = box.parentElement, i = 0; p && i < 3 && own(p); p = p.parentElement, i++) if (vis(p)) { sq = p; break; }
+  if (sq) { sq.setAttribute('data-applyme-cb', tag + '-square'); out.square = true; }
+  return out;
+}
+"""
+
+
+def _cb_on(box):
+    try:
+        return bool(box.evaluate(CB_STATE_JS, timeout=3000))
+    except Exception:
+        return False
+
+
+def _cb_wait_on(page, box, ms=600):
+    for _ in range(ms // 200):
+        if _cb_on(box):
+            return True
+        page.wait_for_timeout(200)
+    return _cb_on(box)
+
+
+def _cb_way(page, box, way, label, tag, consent=False):
+    """Run ONE way of ticking a box (guard-checked). True if it ran; whether the box ended checked is checked after.
+    label: click its label text; input: click the box itself (forced only if something covers it); square: click
+    its small visible square or its wrapper; space: focus it and press Space (guard: only in a select-all group)."""
+    if way == "space":
+        box.focus(timeout=CB_ATTEMPT_MS)
+        guard.press_checkbox_space(page, box, label, consent)
+        return True
+    if way == "input":
+        try:
+            box.click(trial=True, timeout=CB_ATTEMPT_MS)  # visible and nothing on top of it?
+            how = "click"
+        except PWTimeout:
+            if not box.bounding_box():
+                return False                               # hidden: nothing to click
+            how = "force"                                  # covered: force
+        guard.click_checkbox_part(box, label, how, CB_ATTEMPT_MS, consent)
+        return True
+    if not box.evaluate(CB_TARGETS_JS, tag).get(way):
+        return False
+    guard.click_checkbox_part(page.locator(f'[data-applyme-cb="{tag}-{way}"]').first, label, "click", CB_ATTEMPT_MS,
+                              consent)
+    return True
+
+
+def _tick(page, box, label, tag, mem, q, consent=False):
+    """Tick one box: up to 2 tries; each try runs the ways in order and stops at the first one after which the box
+    shows as checked; then it must still be checked 1 s later. Returns (way or None, tries, page_unticked_it)."""
+    reset = False
+    for t in range(1, CB_TRIES + 1):
+        _act(mem, q, f"tick {tag}")
+        worked = last = None
+        for w in CB_WAYS:
+            if _cb_on(box):
+                worked = last or w
+                break
+            try:
+                ran = _cb_way(page, box, w, label, tag, consent)
+            except GuardError:
+                raise
+            except Exception:
+                ran = False
+            if ran:
+                last = w
+                if _cb_wait_on(page, box):
+                    worked = w
+                    break
+        if worked:
+            page.wait_for_timeout(CB_RECHECK_MS)
+            if _cb_on(box):
+                return worked, t, reset
+            reset = True
+    return None, CB_TRIES, reset
+
+
+def _fill_single_checkbox(page, q, a, mem):
+    """A single box (terms, privacy, application updates...) the consent rule said to tick: the same verified ways as
+    checkbox groups (label text, the box, its square/wrapper, Space while it has focus), re-checked after 1 s, at
+    most 2 tries; a box that certifies a fact is refused by the guard. One debug line (the rule's key, way, checked)."""
+    c = box(page, q)
+    boxes = c.locator(CB_BOXES)
+    b = (boxes if boxes.count() else c.locator(CB_CUSTOM)).first
+    label = " ".join(str(_label(b)).split())
+    row = {"checkbox": "single", "field": str(q["aid"])[:40], "rule": _rule_key(a), "way": None, "tries": 0,
+           "checked": False, "page_unticked_it": False}
+    try:
+        _act(mem, q, "check")
+        if _cb_on(b):
+            row.update(way="already checked", checked=True)
+        else:
+            way, tries, reset = _tick(page, b, label, f"{q['nth']}-s", mem, q, consent=True)
+            row.update(way=way, tries=tries, checked=bool(way), page_unticked_it=reset)
+        if row["checked"]:
+            return None
+        why = "the page unticked it again" if row["page_unticked_it"] else "no way of ticking it worked"
+        print(f"   left for you: '{_short(q['label'] or label, 50)}' (the box didn't stay checked: {why})")
+        a["per_box_reported"] = True
+        return CHECKBOX_NOT_VERIFIED
+    finally:
+        dbg = mem.get("debug")
+        if dbg:
+            with open(dbg, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+
+
+def _rule_key(a):
+    """Which rule decided an answer, as a key name only (never the answer): e.g. 'consent: marketing'."""
+    m = re.match(r"consent rule: (.+?) ->", str(a.get("note") or ""))
+    return f"consent: {m.group(1)}" if m else str(a.get("source") or "")[:40]
+
+
+def _fill_checkboxes(page, q, a, mem):
+    """A checkbox group ("select all that apply"): tick ONLY the chosen boxes, each by the first way that verifies
+    (label text, the box, its square, Space), re-checked after 1 s, at most 2 tries per box. Never clicks any other
+    control, never types, never Enter. One debug line per box (label, way, checked yes/no) and one "left for you"
+    line per box that didn't stay checked. Never unticks anything."""
+    v = a["value"]
+    wanted = [x for x in (v if isinstance(v, list) else [v]) if x]
+    c = box(page, q)
+    boxes = c.locator(CB_BOXES)
+    if not boxes.count():
+        boxes = c.locator(CB_CUSTOM)
+    n = boxes.count()
+    labels = [" ".join(str(_label(boxes.nth(i))).split()) for i in range(n)]
+    pick = [i for i, lab in enumerate(labels) if any(_same(lab, w) for w in wanted)]
+    skills_group = engine.is_skills_group(q)
+    name = (lambda i: labels[i]) if skills_group else (lambda i: f"box {i + 1}")  # skill names only, never other text
+    log = {"checkbox_group": str(q["aid"])[:40], "boxes": n, "labels": labels if skills_group else None,
+           "to_check": [i in pick for i in range(n)], "checked_after": None, "verified": False, "problem": None}
+    rows = []
+    try:
+        if len(pick) != len(wanted):
+            log["problem"] = CHECKBOX_NOT_FOUND
+            return log["problem"]
+        _act(mem, q, "check")
+        failed = []
+        for i in pick:
+            b = boxes.nth(i)
+            row = {"checkbox": name(i), "group": str(q["aid"])[:40], "way": None, "tries": 0, "checked": False,
+                   "page_unticked_it": False}
+            if _cb_on(b):
+                row.update(way="already checked", checked=True)
+            else:
+                way, tries, reset = _tick(page, b, labels[i], f"{q['nth']}-{i}", mem, q)
+                row.update(way=way, tries=tries, checked=bool(way), page_unticked_it=reset)
+            rows.append(row)
+            if not row["checked"]:
+                failed.append(i)
+                why = "the page unticked it again" if row["page_unticked_it"] else "no way of ticking it worked"
+                print(f"   left for you: '{_short(q['label'], 50)}' (box '{name(i)}' didn't stay checked: {why})")
+        after = [_cb_on(boxes.nth(i)) for i in range(n)]
+        log["checked_after"] = after
+        nones = [i for i, lab in enumerate(labels) if engine.NONE_RE.search(engine.norm(lab))]
+        if failed:
+            log["problem"] = CHECKBOX_NOT_VERIFIED
+            a["per_box_reported"] = True  # the per-box lines above already told Ali
+        elif any(after[i] for i in nones) and sum(after) > 1:
+            log["problem"] = "None of the above is ticked together with another box"
+        else:
+            log["verified"] = True
+        return log["problem"]
+    finally:
+        dbg = mem.get("debug")
+        if dbg:
+            with open(dbg, "a", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+                f.write(json.dumps(log) + "\n")
+
+
 def _label(loc):
-    return loc.evaluate("""e => { const l = e.id && document.querySelector(`label[for="${CSS.escape(e.id)}"]`);
-                               return l ? l.innerText : (e.value || ''); }""")
+    return loc.evaluate(LABEL_OF_JS)
 
 
 # ------------------------------------------------------------------ sign in / create account
@@ -889,12 +1191,132 @@ def _type_login(page, email, pw):
         return False
 
 
-def sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch):
+VERIFIED_RE = re.compile(r"\b(verified|activated|success\w*|thank you|you can now sign in|account is (now )?active)\b",
+                         re.I)
+NOT_VERIFIED_RE = re.compile(r"not (been |yet )?(verified|activated)|expired|invalid|no longer valid|already used",
+                             re.I)
+
+
+def _find_by_text(page, sel, rx):
+    """The first visible control matching sel whose own text matches rx (found by meaning), else None."""
+    loc = page.locator(sel).filter(visible=True)
+    for i in range(min(loc.count(), 60)):
+        if rx.match(guard._norm(guard.element_text(loc.nth(i)))):
+            return loc.nth(i)
+    return None
+
+
+def _wait_for(page, sel, seconds=10):
+    end = time.time() + seconds
+    while time.time() < end:
+        loc = page.locator(sel).filter(visible=True)
+        if loc.count():
+            return loc
+        page.wait_for_timeout(500)
+    return None
+
+
+def _reset_password(page, con, posting, host, row, p, wait_for_ali, debug_path=None):
+    """Forgot Password, done by ApplyMe (the guard's ONE password-reset exception):
+    1. click "Forgot your password?" (found by meaning) on the sign-in page,
+    2. type the login email into the reset page's only field and click its single reset button
+       (the guard checks the page: reset heading/address, one email field, no application content, one button),
+    3. wait for Workday's reset email in Gmail (read-only, this company's Workday emails only),
+    4. open the link only if it is on this company's Workday site,
+    5. make a new strong unique password, save it to Windows Credential Manager FIRST, type it into the new
+       password fields, and let Ali click that page's save button (it is not covered by the guard's exception).
+    Returns (ok, why). Never prints or logs the password, the email or the link."""
+    tag = f"#{posting['id']} {posting['company_name']}"
+    link = _find_by_text(page, "a, button, [role=button], [role=link]", guard.FORGOT_LINK_RE)
+    if link is None:
+        return False, "no forgot-password link on the sign-in page"
+    try:
+        guard.click_forgot_password(link)
+    except GuardError as e:
+        return False, f"guard: {e}"
+    box_ = _wait_for(page, 'input[type=email], input[data-automation-id*="email" i]')
+    if box_ is None:
+        return False, "the forgot-password page didn't show an email field"
+    box_.first.fill(row["login_email"])
+    btn = _find_by_text(page, "button, input[type=submit], [role=button]", guard.RESET_BUTTON_RE)
+    if btn is None:
+        return False, "no reset button on the forgot-password page"
+    try:
+        guard.click_reset_submit(btn)
+    except GuardError as e:
+        return False, f"guard: {e}"
+    page.wait_for_timeout(1500)
+    print("   waiting for Workday's password-reset email in Gmail (up to 2 minutes)...")
+    url, why = gmail.wait_for_link(p.get("email"), host, "reset", debug_path=debug_path, company_only=True)
+    if not url:
+        return False, why
+    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    fields = _wait_for(page, "input[type=password]")
+    if fields is None:
+        return False, "the reset link's page had no new-password field"
+    pw = accounts.replace_password(con, host)  # saved to the vault BEFORE it is typed anywhere
+    for i in range(fields.count()):  # new password + verify new password
+        _fill_secret(fields.nth(i), pw)
+    print(f"   A new password is typed in and saved in Windows Credential Manager as "
+          f"\"{accounts.label(row['company'], host)}\".")
+    if not wait_for_ali(f"{tag}: click the button under the new password in that tab to save it (ApplyMe doesn't "
+                        f"click that one), then press Enter. ApplyMe then signs in with the new password."):
+        return False, "stopped at the new-password page at your request (the new password is in the vault)"
+    page.goto(posting["url"], wait_until="domcontentloaded", timeout=60000)
+    return True, "reset the password through Forgot Password + Gmail; the new one is saved in the vault"
+
+
+def _signin_kind(err):
+    """What a failed sign-in said, as a short kind (never the page text itself in logs)."""
+    if VERIFY_RE.search(err or "") or re.search(r"not (been |yet )?(verified|activated)|unverified", err or "", re.I):
+        return "not verified"
+    if LOCKED_RE.search(err or ""):
+        return "locked"
+    if BAD_LOGIN_RE.search(err or ""):
+        return "wrong email or password"
+    return "other error" if err else "no message"
+
+
+def _log_signin(debug_path, **row):
+    """One debug line per sign-in step: page kind, vault yes/no, verified yes/no, step, result. Never passwords."""
+    if debug_path:
+        with open(debug_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"signin": row.pop("step"), **row}) + "\n")
+
+
+def _verify_by_gmail(page, posting, host, p, debug_path=None, lookback_min=None):
+    """Open Workday's "verify your email" link from Gmail (read-only IMAP, see autofill/gmail.py) in this tab, so
+    Ali never has to click it. Only a link on this company's Workday site is opened (page.goto: no click, so the
+    guard isn't involved). Returns (ok, why). Never prints the link, the email or any password."""
+    addr = p.get("email")
+    if not gmail.configured(addr):
+        return False, "Gmail isn't set up for ApplyMe (python applyme.py gmail set)"
+    if lookback_min:  # an account made earlier: its email may already be there (this company's emails only)
+        print(f"   looking in Gmail for {posting['company_name']}'s verification email (last 24 hours)...")
+        link, why = gmail.wait_for_link(addr, host, "verify", debug_path=debug_path, wait_s=0,
+                                        window_min=lookback_min, company_only=True)
+    else:
+        print("   waiting for Workday's verification email in Gmail (up to 2 minutes)...")
+        link, why = gmail.wait_for_link(addr, host, "verify", debug_path=debug_path)
+    if not link:
+        return False, why
+    page.goto(link, wait_until="domcontentloaded", timeout=60000)
+    s = settle(page)
+    txt = body_text(page) or ""
+    if NOT_VERIFIED_RE.search(txt) or not (s in ("signin", "form") or VERIFIED_RE.search(txt)):
+        return False, "the verification page didn't confirm the account"
+    if s not in ("signin", "form", "create"):  # a "verified!" page: back to the job to sign in and continue
+        page.goto(posting["url"], wait_until="domcontentloaded", timeout=60000)
+    return True, "verified the account email through Gmail"
+
+
+def sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch, debug_path=None):
     """Returns (ok, notes). Looks at what Workday is showing (sign-in form, create-account form, 'verify your email',
     security check, application form) and handles it, until the application form appears. Every click is checked:
     if the page didn't change, it says why or tries another way of clicking. Pauses for email verification,
     security checks and sign-in errors; never solves them."""
-    notes, tag, tries = [], f"#{posting['id']} {posting['company_name']}", 0
+    notes, tag, tries, verify_tries, last_err = [], f"#{posting['id']} {posting['company_name']}", 0, 0, ""
+    reset_tries = 0
     for _ in range(10):
         s = settle(page)
         row = accounts.find(con, host)
@@ -914,6 +1336,13 @@ def sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch):
                 if not _wait_cloudflare(page, posting, wait_for_ali):
                     return False, notes + ["skipped: security check"]
             elif VERIFY_RE.search(txt):
+                if verify_tries < 1:
+                    verify_tries += 1
+                    ok_v, why = _verify_by_gmail(page, posting, host, p, debug_path)
+                    print(f"   Gmail: {why}")
+                    if ok_v:
+                        notes.append(why)
+                        continue
                 if not wait_for_ali(f"{tag}: Workday wants you to verify the email address. Click the link in the "
                                     f"email Workday sent to {p.get('email')}, then press Enter (ApplyMe signs in)."):
                     return False, notes
@@ -928,70 +1357,184 @@ def sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch):
                         f"{tag}: please switch the tab to the Sign In form, then press Enter."):
                     return False, notes
                 continue
-            ok, n = _create_account(page, con, cfg, posting, host, p, wait_for_ali)
+            ok, n = _create_account(page, con, cfg, posting, host, p, wait_for_ali, debug_path)
             notes += n
             if not ok:
                 return False, notes
             continue
         # s == "signin"
         if not row:
+            _log_signin(debug_path, state=s, in_vault=False, verified=None, step="create account link")
             if not _click_button(page, "createAccountLink", "Create Account"):
                 return False, notes + ["no Create Account button found: sign in or create the account yourself"]
             continue
         pw = accounts.password_for(row)
         if not pw:
+            _log_signin(debug_path, state=s, in_vault=True, verified=bool(row["email_verified"]),
+                        step="password missing from Credential Manager")
             return False, notes + ["account recorded but its password is missing from Windows Credential Manager"]
-        if tries >= 3:
-            if not wait_for_ali(f"{tag}: Sign In still hasn't gone through after 3 tries. Please sign in yourself in "
-                                f"that tab (password: python applyme.py accounts show \"{row['company']}\"), then "
-                                f"press Enter."):
+        if not row["email_verified"] and verify_tries < 1 and gmail.configured(p.get("email")):
+            # made earlier and never verified: its email may already be in the inbox (last 24 h, this company only)
+            verify_tries += 1
+            ok_v, why = _verify_by_gmail(page, posting, host, p, debug_path, lookback_min=24 * 60)
+            print(f"   Gmail: {why}")
+            _log_signin(debug_path, state=s, in_vault=True, verified=False, step="gmail verify before sign-in",
+                        result="verified" if ok_v else "not verified")
+            if ok_v:
+                accounts.touch(con, host, verified=True)
+                notes.append(why)
+                continue
+        if tries >= 1:  # at most ONE failed sign-in, so the account isn't locked further
+            print(f"   One Sign In attempt failed{f' (Workday says: {last_err[:160]!r})' if last_err else ''}. "
+                  f"ApplyMe won't try that password again.")
+            if reset_tries < 1 and gmail.configured(p.get("email")):
+                reset_tries += 1
+                ok_r, why = _reset_password(page, con, posting, host, row, p, wait_for_ali, debug_path)
+                print(f"   Forgot Password: {why}")
+                _log_signin(debug_path, state=s, in_vault=True, verified=bool(row["email_verified"]),
+                            step="forgot password", result="new password saved" if ok_r else "failed")
+                if ok_r:
+                    notes.append(why)
+                    tries, last_err = 0, ""
+                    continue
+                if why.startswith("stopped"):
+                    return False, notes + [why]
+            elif not gmail.configured(p.get("email")):
+                print("   Forgot Password needs Gmail set up (python applyme.py gmail set).")
+            _log_signin(debug_path, state=s, in_vault=True, verified=bool(row["email_verified"]),
+                        step="paused after one failed sign-in", result=_signin_kind(last_err))
+            if not wait_for_ali(f"{tag}: sign in yourself in that tab, or use 'Forgot your password?' there. If you set "
+                                f"a new password, save it with: python applyme.py accounts set \"{row['company']}\". "
+                                f"Then press Enter."):
                 return False, notes
-            tries = 0
+            tries, last_err = 0, ""
+            row = accounts.find(con, host)
             continue
         if not _type_login(page, row["login_email"], pw):
             notes.append("the password box didn't take the whole saved password")
-        _click_button(page, "signInSubmitButton", "Sign In", skip=tries)  # each retry clicks a different way
+        _click_button(page, "signInSubmitButton", "Sign In", skip=tries)
         tries += 1
         if settle(page, leave="signin", timeout=20) != "signin":
             accounts.touch(con, host)
+            _log_signin(debug_path, state=s, in_vault=True, verified=bool(row["email_verified"]), step="sign in",
+                        result="signed in")
             notes.append(f"signed in with the saved {row['company']} account")
             continue
-        err = errors_text(page)
+        err = last_err = errors_text(page)
+        _log_signin(debug_path, state=s, in_vault=True, verified=bool(row["email_verified"]), step="sign in",
+                    result=_signin_kind(err))
         print(f"   Sign In attempt {tries}: still on the sign-in page" + (f'. Workday says: "{err}"' if err else ""))
         if VERIFY_RE.search(err) or re.search(r"not (been |yet )?(verified|activated)|unverified", err, re.I):
+            if verify_tries < 1:
+                verify_tries += 1
+                ok_v, why = _verify_by_gmail(page, posting, host, p, debug_path, lookback_min=24 * 60)
+                print(f"   Gmail: {why}")
+                if ok_v:
+                    accounts.touch(con, host, verified=True)
+                    notes.append(why)
+                    tries, last_err = 0, ""
+                    continue
+            if gmail.configured(p.get("email")) and reset_tries < 1:
+                continue  # no verification email: the next loop runs Forgot Password (one failed attempt so far)
             if not wait_for_ali(f"{tag}: Workday says the email isn't verified yet. Click the link in the email "
                                 f"Workday sent to {row['login_email']}, then press Enter (ApplyMe signs in again)."):
                 return False, notes
-            tries = 0
-        elif LOCKED_RE.search(err) or BAD_LOGIN_RE.search(err):
-            if not wait_for_ali(f"{tag}: Workday refused the sign-in (\"{err[:160]}\"). Please sign in yourself in "
-                                f"that tab (password: python applyme.py accounts show \"{row['company']}\"), then "
-                                f"press Enter."):
-                return False, notes
+            tries, last_err = 0, ""
+        # wrong email/password, locked, or anything else: the next loop pauses (one failed attempt only)
     return settle(page) == "form", notes
 
 
-def _create_account(page, con, cfg, posting, host, p, wait_for_ali):
+ACCOUNT_TERMS_RE = re.compile(r"(accept|agree|consent|acknowledge|read)\b.{0,60}\b(terms|privacy|conditions)", re.I)
+BOX_ROW_TEXT_JS = r"""
+(box) => {  // the text of the box's own row: the nearest ancestor that holds text and no other checkbox
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  for (let p = box.parentElement, i = 0; p && i < 6; p = p.parentElement, i++) {
+    if (p.querySelectorAll('input[type=checkbox], [role=checkbox]').length > 1) break;
+    const t = clean(p.innerText);
+    if (t) return t.slice(0, 300);
+  }
+  return '';
+}
+"""
+
+
+def _account_boxes(page, posting, p, wait_for_ali, debug_path=None):
+    """The Create Account form's checkboxes, BEFORE the email/password are filled. Each box's own label goes
+    through the consent rules: terms / privacy / "I have read and agree" / "I acknowledge" and application-updates
+    boxes are ticked (label text, the box, its square/wrapper, Space while it has focus; checked again 1 s later;
+    2 tries), marketing boxes stay unticked, anything else (a certification...) is left for Ali. A box that can't be
+    verified, or a terms text with no box ApplyMe can find, is left for Ali with a "left for you" line, and then it
+    pauses. One debug line per box (rule key, action, way, checked: never values). Returns (ok, notes)."""
+    tag, notes, left = f"#{posting['id']} {posting['company_name']}", [], []
+    mem = {"actions": {}}
+    boxes = page.locator(CB_BOXES)
+    if not boxes.count():
+        boxes = page.locator(CB_CUSTOM)
+    rows = []
+    for i in range(boxes.count()):
+        b = boxes.nth(i)
+        label = " ".join(str(_label(b) or "").split())
+        if not label:
+            try:
+                label = b.evaluate(BOX_ROW_TEXT_JS) or ""
+            except Exception:
+                label = ""
+        q = {"key": f"acct-{i}", "aid": f"account-box-{i + 1}", "label": label or "account box", "kind": "checkbox",
+             "options": [], "description": "", "box_label": label, "nth": 1}
+        r = engine.consent_answer(q, p) if label else None
+        row = {"account_checkbox": i + 1, "rule": None, "action": None, "way": None, "tries": 0, "checked": _cb_on(b),
+               "label_found": bool(label), "label_words": len(label.split()),  # never the text itself
+               "certifies": bool(engine.CERT_STRONG.search(label) or engine.CERT_TOPIC.search(label)),
+               "consent_words": bool(engine.CONSENT_CTX.search(label))}
+        if r:
+            row["rule"] = "consent: " + r[2].split("consent rule: ", 1)[-1].split(" ->")[0]
+        if r and str(r[0]).lower().startswith("y"):
+            row["action"] = "tick"
+            if row["checked"]:
+                row["way"] = "already checked"
+            else:
+                try:
+                    way, tries, _reset = _tick(page, b, label, f"acct-{i}", mem, q, consent=True)
+                except GuardError as e:
+                    way, tries = None, 0
+                    print(f"   (guard: {e})")
+                row.update(way=way, tries=tries, checked=bool(way))
+            if row["checked"]:
+                notes.append(f"account form: ticked a consent box ({r[2]})")
+            else:
+                left.append((label, "the box didn't stay checked"))
+        elif r:
+            row["action"] = "leave unticked"  # marketing: No (never unticks a box that is already ticked)
+        else:
+            row["action"] = "left for you"
+            reason = ("it certifies a fact (yours to tick)" if row["certifies"] else
+                      "no consent rule matches its wording" if label else "the box has no label ApplyMe can read")
+            row["reason"] = reason
+            left.append((label or "a box with no label", reason))
+        rows.append(row)
+    if not any(r["action"] in ("tick", "left for you") for r in rows) and             ACCOUNT_TERMS_RE.search(body_text(page) or ""):  # terms to accept, but no box for them was found
+        left.append(("terms and conditions", "the page asks you to accept terms but ApplyMe found no box to tick"))
+        rows.append({"account_checkbox": None, "rule": None, "action": "left for you", "way": None, "tries": 0,
+                     "checked": False})
+    if debug_path:
+        with open(debug_path, "a", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+    for label, reason in left:
+        print(f"   left for you: '{_short(label, 50)}' ({reason})")
+    if left and not wait_for_ali(f"{tag}: on the Create Account form, tick the box(es) listed above yourself if you "
+                                 f"agree, then press Enter (ApplyMe fills the email/password and creates the account)."):
+        return False, notes
+    return True, notes
+
+
+def _create_account(page, con, cfg, posting, host, p, wait_for_ali, debug_path=None):
     """Fill and send Workday's Create Account form. Returns (ok, notes)."""
     notes, tag, email = [], f"#{posting['id']} {posting['company_name']}", p.get("email")
-    # The account terms/privacy box goes through the consent rules (a pure "I certify" box would pause instead).
-    cb = page.locator(f'input{AID("createAccountCheckbox")}, input[type=checkbox]').filter(visible=True)
-    if not cb.count():  # Workday sometimes hides the real checkbox under a styled one
-        cb = page.locator(f'input{AID("createAccountCheckbox")}')
-    if cb.count():
-        text = cb.first.evaluate("e => (e.closest('div') || e).innerText || ''") or ""
-        q = {"key": "acct", "label": " ".join(text.split())[:300] or "account terms", "kind": "checkbox",
-             "options": [], "description": ""}
-        r = engine.consent_answer(q, p)
-        if not (r and str(r[0]).lower().startswith("y")):
-            if not wait_for_ali(f"{tag}: the Create Account form has a box that isn't a privacy consent "
-                                f"(\"{q['label'][:120]}\"). Tick it yourself if you agree, then press Enter."):
-                return False, notes
-        elif not cb.first.is_checked():
-            cb.first.check(force=True)
-            if not cb.first.is_checked():
-                cb.first.click(force=True)
-            notes.append(f"account form: ticked the privacy-consent box ({r[2]})")
+    ok, n = _account_boxes(page, posting, p, wait_for_ali, debug_path)  # terms / privacy boxes first
+    notes += n
+    if not ok:
+        return False, notes
     pw = accounts.create(con, posting["company_name"], "workday", host, email,
                          int(cfg.get("autofill", {}).get("password_length", 20)))
     page.locator(f'input{AID("email")}, input[type=email]').filter(visible=True).first.fill(email)
@@ -1123,7 +1666,7 @@ def resume_answer(q, entries, counters, p=None):
 
 # ------------------------------------------------------------------ the whole role
 def fill_role(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_path, dry_run=False, watch=False,
-              debug_path=None):
+              debug_path=None, auto_advance=False):
     """Returns (answers, notes, cost, reached_review)."""
     host = urlsplit(posting["url"]).netloc.lower()
     notes, cost = [], 0.0
@@ -1144,7 +1687,7 @@ def fill_role(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pat
     if dry_run:
         return [], ["dry run: stopped at the sign-in step"], 0.0, False
 
-    ok, n = sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch)
+    ok, n = sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch, debug_path)
     notes += n
     if not ok:
         notes.append(f"not signed in: finish signing in, then run: python applyme.py open 1 --id {posting['id']}")
@@ -1154,35 +1697,181 @@ def fill_role(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pat
     notes += [f"resume entries: {x}" for x in problems]
 
     def relogin():
-        ok, n = sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch)
+        ok, n = sign_in(page, con, cfg, here, posting, host, p, wait_for_ali, watch, debug_path)
         notes.extend(n)
         return ok
     answers, c, review = fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_path, entries,
-                                    notes, watch=watch, debug_path=debug_path, relogin=relogin)
+                                    notes, watch=watch, debug_path=debug_path, relogin=relogin,
+                                    auto_advance=auto_advance)
     return answers, notes, cost + c, review
 
 
+CC305_RE = re.compile(r"voluntary self-identification of disability|\bcc-305\b|\b1250-0005\b", re.I)
+
+# Auto-advance: the Workday pages ApplyMe knows. Any other page (an assessment, a survey...) stops the run.
+KNOWN_PAGE_RE = re.compile(r"my information|my experience|application questions|voluntary disclosures|"
+                           r"self[- ]?identif|disability|review", re.I)
+TROUBLE_RE = re.compile(r"captcha|verify (that )?you('| a)re (a )?human|unusual activity|suspicious activity|"
+                        r"account (has been |is )?(locked|disabled|suspended)|locked out|too many (failed )?"
+                        r"(attempts|sign.?in)|temporarily (locked|blocked)|sign.?in (failed|error)|"
+                        r"session (has )?expired", re.I)
+TROUBLE_JS = r"""
+() => [(document.body ? document.body.innerText : '').slice(0, 20000),
+       ...[...document.querySelectorAll('iframe')].map(f => f.src || '')].join(' ')
+"""
+CERTIFY_RE = re.compile(r"\bi certify\b|\bcertif(y|ies)\b|\battest|true (and|,) (accurate|complete|correct)|"
+                        r"accurate and complete|signature|e-?sign", re.I)
+
+
+def _trouble(page):
+    """A captcha, lockout, 'unusual activity' or sign-in problem on the page: the matched words, else ''."""
+    try:
+        m = TROUBLE_RE.search(page.evaluate(TROUBLE_JS) or "")
+    except Exception:
+        return ""
+    return m.group(0) if m else ""
+
+
+def _page_state(page, mem, title):
+    """After filling a page: (required fields still empty, boxes/fields that certify or sign). Labels only."""
+    try:
+        qs = page.evaluate(READ_JS)
+    except Exception:
+        qs = []
+    missing, certify = [], []
+    for q in qs:
+        a = mem["decided"].get(q["key"]) or {}
+        label = _short(q["label"] or q.get("box_label") or q["aid"], 50)
+        if q["required"] and not q["has_value"] and q["kind"] != "file":
+            missing.append((label, _safe_reason(a, mem.get("p")) if a else "not answered"))
+        text = f"{q['label']} {q.get('box_label') or ''} {q.get('description') or ''}"
+        if not q["has_value"] and ((q["kind"] == "checkbox" and CERTIFY_RE.search(text)) or
+                                   str(a.get("note") or "").startswith("signature")):
+            certify.append(label)
+    return missing, certify
+
+
+def _refill(page, mem, resume_path, notes):
+    """Auto-advance: required fields still empty although ApplyMe has an answer for them (e.g. skipped because a
+    saved draft's value seemed to be there): one more try each. True if anything was tried."""
+    try:
+        qs = page.evaluate(READ_JS)
+    except Exception:
+        return False
+    tried = False
+    for q in qs:
+        a = mem["decided"].get(q["key"])
+        if not a or a.get("ask") or a.get("idle") or q["has_value"] or not q["required"] or q["kind"] == "file":
+            continue
+        if q["key"] in mem["gave_up"] or mem["tries"].get(q["key"], 0) >= MAX_FIELD_TRIES:
+            continue
+        _skip_log(mem, q, "retried before pausing (it has an answer but was still empty)")
+        _try_field(page, q, a, mem, resume_path, notes)
+        tried = True
+    return tried
+
+
+def _skip_log(mem, q, why):
+    """Debug line: a field ApplyMe didn't fill (or retried) and why. Field id and reason only, never values."""
+    if mem.get("debug"):
+        with open(mem["debug"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({"skip": str(q["aid"])[:60], "why": why}) + "\n")
+
+
+def _page_summary(mem, title):
+    """(filled, [double-check labels], [(left-for-you label, reason)]) for one page: labels and reasons only."""
+    keys = mem.get("page_keys", {}).get(title, [])
+    filled, guesses, left = 0, [], []
+    for k in keys:
+        a = mem["decided"].get(k)
+        if not a:
+            continue
+        label = _short(str(a.get("label") or k).split(": ", 1)[-1], 50)
+        if a.get("ask"):
+            left.append((label, _safe_reason(a, mem.get("p"))))
+        elif a.get("value") not in (None, "", []) and not a.get("idle"):
+            filled += 1
+            if a.get("guess"):
+                guesses.append(label)
+    return filled, guesses, left
+
+
+def _print_page_summary(mem, title):
+    filled, guesses, left = _page_summary(mem, title)
+    print(f"   page '{title}': filled {filled}, {len(guesses)} guess(es) to double-check, {len(left)} left for you")
+    for g in guesses:
+        print(f"     double-check: '{g}'")
+
+
+def _print_full_summary(mem, why):
+    print(f"\n   ===== auto-advance stopped: {why}")
+    print("   Summary of all pages:")
+    for title in mem.get("page_order", []):
+        filled, guesses, left = _page_summary(mem, title)
+        print(f"   - '{title}': filled {filled}")
+        for g in guesses:
+            print(f"       double-check: '{g}'")
+        for label, reason in left:
+            print(f"       left for you: '{label}' ({reason})")
+    if not mem.get("page_order"):
+        print("   (no application page was filled)")
+
+
 def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_path, entries, notes, watch=False,
-               debug_path=None, relogin=None):
+               debug_path=None, relogin=None, auto_advance=False):
     """Page after page until the Review page. Returns (answers, cost, reached_review).
 
     Per page: pass 1 and 2 fill (each pass re-reads the page up to 3 times, for fields that appear late), then
-    Save and Continue. If Workday still shows errors on pass 3, it pauses and lists the fields for Ali to fix."""
+    Save and Continue. If Workday still shows errors on pass 3, it pauses and lists the fields for Ali to fix.
+
+    auto_advance: no pause after each page; Save and Continue is clicked by itself (the same guarded button), but it
+    STOPS and waits for Ali (saying why) at the Review page (always the end), a required field left for him, an
+    unfamiliar page, a captcha / lockout / unusual-activity / sign-in problem, a Save and Continue that fails or
+    doesn't change the page, the same page twice in a row, and a disability signature/date or "I certify" box.
+    Enter (wait_for_ali -> True) = "I handled it, carry on"; s = stop. A full summary of all pages is printed at
+    the stop."""
     page.set_default_timeout(STEP_TIMEOUT_MS)  # no click/type/wait can hang the run
     mem = {"tries": {}, "actions": {}, "gave_up": set(), "decided": {}, "options": {}, "added": set(),
-           "prefilled": {}, "uploaded": set(), "p": p, "debug": debug_path}
+           "prefilled": {}, "uploaded": set(), "p": p, "debug": debug_path, "page_keys": {}, "page_order": []}
     entries = dict(entries, education=one_education(entries, p))  # one education entry: your college
     cost, passes, relogins, first = 0.0, {}, 0, True
     tag = f"#{posting['id']}"
+    moved_from = None  # auto-advance: the page Save and Continue just left (same page again = a loop)
+
+    def stop_for_ali(why, ask):
+        """auto-advance: print why and wait. True = Ali handled it and ApplyMe carries on."""
+        print(f"\n   AUTO-ADVANCE PAUSED: {why}")
+        if wait_for_ali(f"{tag}: {ask} Press Enter to carry on, or type s to stop here."):
+            return True
+        notes.append(f"stopped: {why}")
+        _print_full_summary(mem, why)
+        return False
+
     for _ in range(30):  # ~6 pages x up to 3 passes, plus sign-ins; each page is capped separately
         s = settle(page)
+        if auto_advance:
+            bad = _trouble(page)
+            if bad:
+                if stop_for_ali(f"the page shows '{bad}' (captcha / lockout / sign-in problem): ApplyMe never "
+                                f"gets past these", "Sort it out in the tab yourself."):
+                    continue
+                return _answers(mem, notes), cost, False
         if s != "form":  # a sign-in / account / verify page is never read or filled as an application page
+            if auto_advance and s == "other":
+                if stop_for_ali("this page isn't a Workday application page ApplyMe can recognise",
+                                "Look at the tab and move it to the next application page yourself."):
+                    continue
+                return _answers(mem, notes), cost, False
             if relogins >= 2 or relogin is None:
                 notes.append(f"Workday keeps showing a '{s}' page instead of the application: finish it yourself")
+                if auto_advance:
+                    _print_full_summary(mem, f"Workday keeps showing a '{s}' page (sign-in problem)")
                 break
             relogins += 1
             if not relogin():
                 notes.append(f"not signed in: finish signing in, then run: python applyme.py open 1 --id {posting['id']}")
+                if auto_advance:
+                    _print_full_summary(mem, "sign-in problem: not signed in")
                 break
             continue
         title = step_title(page) or "(page with no title)"
@@ -1194,16 +1883,52 @@ def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pa
         if re.search(r"\breview\b", title, re.I) or page.locator(", ".join(
                 f'{AID(a)}:has-text("Submit")' for a in NEXT_AIDS)).count():
             notes.append("stopped on the Review page: read everything, then click Submit yourself")
+            if auto_advance:
+                _print_full_summary(mem, "reached the Review page (final stop): read everything, then click Submit "
+                                         "yourself")
             return _answers(mem, notes), cost, True
+        if auto_advance:
+            if not KNOWN_PAGE_RE.search(title):
+                if stop_for_ali(f"unfamiliar page '{title}': ApplyMe doesn't know this kind of page",
+                                "Fill it and click Save and Continue yourself."):
+                    moved_from = None
+                    continue
+                return _answers(mem, notes), cost, False
+            if moved_from == title:
+                moved_from = None
+                if stop_for_ali(f"'{title}' appeared again right after Save and Continue (a loop)",
+                                "Check the page and fix what Workday asks for."):
+                    continue
+                return _answers(mem, notes), cost, False
         passes[title] = passes.get(title, 0) + 1
         if passes[title] > MAX_PAGE_PASSES:
             notes.append(f"'{title}' still had errors after your fixes: finish it yourself")
+            if auto_advance:
+                _print_full_summary(mem, f"'{title}' still had errors after your fixes")
             break
+        if title not in mem["page_order"]:
+            mem["page_order"].append(title)
         if passes[title] < MAX_PAGE_PASSES:
             cost += _do_pass(con, cfg, here, page, posting, p, ask_fn, entries, resume_path, title, notes,
                              debug_path, mem)
-            if watch and not wait_for_ali(f"{tag} page '{title}' is filled (pass {passes[title]}). Look it over; "
-                                          f"press Enter to Save and Continue."):
+            if auto_advance:
+                _print_page_summary(mem, title)
+                missing, certify = _page_state(page, mem, title)
+                if missing and _refill(page, mem, resume_path, notes):
+                    missing, certify = _page_state(page, mem, title)  # some had an answer: tried once more
+                if missing:
+                    for label, reason in missing:
+                        print(f"   left for you (required): '{label}' ({reason})")
+                    if not stop_for_ali(f"{len(missing)} required field(s) on '{title}' are left for you",
+                                        "Fill them in the tab (ApplyMe then clicks Save and Continue)."):
+                        return _answers(mem, notes), cost, False
+                elif certify:
+                    if not stop_for_ali(f"'{title}' has a signature/date or 'I certify' box ApplyMe never fills: "
+                                        + ", ".join(f"'{c}'" for c in certify),
+                                        "Fill/tick those yourself (ApplyMe then clicks Save and Continue)."):
+                        return _answers(mem, notes), cost, False
+            elif watch and not wait_for_ali(f"{tag} page '{title}' is filled (pass {passes[title]}). Look it over; "
+                                            f"press Enter to Save and Continue."):
                 notes.append(f"stopped on '{title}' at your request")
                 break
         else:  # 3rd time on a failing page: no more filling, tell Ali exactly which fields
@@ -1214,13 +1939,19 @@ def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pa
             if not wait_for_ali(f"{tag}: fix those fields in the tab, then press Enter (ApplyMe clicks Save and "
                                 f"Continue once). Type s to stop here."):
                 notes.append(f"stopped on '{title}' at your request")
+                if auto_advance:
+                    _print_full_summary(mem, f"stopped on '{title}' at your request")
                 break
         result = save_and_continue(page, debug_path)
         if result == "missing":
             notes.append(f"no Save and Continue button found on '{title}': continue yourself")
+            if auto_advance:
+                _print_full_summary(mem, f"no Save and Continue button found on '{title}'")
             break
         if result == "refused":
             notes.append(f"the button on '{title}' isn't Save and Continue (the guard refused it): continue yourself")
+            if auto_advance:
+                _print_full_summary(mem, f"the button on '{title}' isn't Save and Continue (the guard refused it)")
             break
         if result == "stuck":
             print(f"\n   Save and Continue on '{title}' didn't move the page after {MAX_SAVE_CLICKS} tries "
@@ -1229,9 +1960,22 @@ def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pa
             if not wait_for_ali(f"{tag}: click Save and Continue yourself in the tab (fix anything Workday asks "
                                 f"for first), then press Enter. Type s to stop here."):
                 notes.append(f"stopped on '{title}' at your request (Save and Continue didn't respond)")
+                if auto_advance:
+                    _print_full_summary(mem, f"Save and Continue on '{title}' didn't change the page")
                 break
         elif result == "errors":
             notes.append(f"'{title}' pass {passes[title]}: Workday still wants: " + ", ".join(fields_to_fix(page, mem)))
+            if auto_advance:
+                print(f"   Workday says: {workday_messages(page, p) or '(no message on the page)'}")
+                if not stop_for_ali(f"Save and Continue on '{title}' failed: Workday still wants: "
+                                    + (", ".join(fields_to_fix(page, mem)) or "(see the red message)"),
+                                    "Fix those fields in the tab."):
+                    return _answers(mem, notes), cost, False
+        elif result == "moved":
+            moved_from = title
+    else:
+        if auto_advance:
+            _print_full_summary(mem, "too many steps without reaching the Review page")
     return _answers(mem, notes), cost, False
 
 
@@ -1431,6 +2175,8 @@ def workday_messages(page, p):
 def _safe_reason(a, p):
     """Why a field was left for you, without any value: the problem, or the note cut before anything it wanted."""
     r = a.get("problem") or a.get("note") or "needs your answer"
+    if re.search(r"Claude could not answer|not covered by your profile|not answered \(dry run\)|unclear field", r):
+        r = "question not recognized"
     r = re.split(r";\s*ApplyMe stopped|\(wanted|: fill it yourself \(", r)[0].strip(" ;:")
     return _redact(r, p or {})[:140] or "needs your answer"
 
@@ -1442,7 +2188,9 @@ def _report_left(mem):
     for key, a in mem["decided"].items():
         if a.get("ask") and key not in done:
             done.add(key)
-            label = str(a.get("label") or key).split(": ", 1)[-1][:60]
+            if a.get("per_box_reported"):
+                continue  # one line per unticked box was already printed
+            label = _short(str(a.get("label") or key).split(": ", 1)[-1], 50)
             print(f"   left for you: '{label}' ({_safe_reason(a, mem.get('p'))})")
 
 
@@ -1489,6 +2237,40 @@ def _wait_cloudflare(page, posting, wait_for_ali):
     return wait_for_ali(f"#{posting['id']}: the page shows a security check. Please complete it yourself in that tab.")
 
 
+# When a page shows no fields: what IS on it, as names and counts only (never text or values), so the next fix can
+# target the real markup.
+STRUCTURE_JS = r"""
+() => {
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const count = (sel, attr) => { const m = {}; for (const e of document.querySelectorAll(sel)) if (vis(e)) {
+      const k = e.getAttribute(attr).replace(/[0-9a-f]{8,}/gi, '#'); m[k] = (m[k] || 0) + 1; }
+    return Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, 40); };
+  const chain = e => { const c = []; for (let p = e.parentElement; p && p !== document.body && c.length < 8; p = p.parentElement)
+      c.push(p.tagName.toLowerCase() + (p.getAttribute('data-automation-id') ? '[aid=' + p.getAttribute('data-automation-id').replace(/[0-9a-f]{8,}/gi, '#') + ']' : '') +
+             (p.hasAttribute('data-fkit-id') ? '[fkit]' : '') + (p.getAttribute('role') ? '[role=' + p.getAttribute('role') + ']' : ''));
+    return c; };
+  const btns = [...document.querySelectorAll('button[aria-haspopup="listbox"], [role="combobox"]')].filter(vis);
+  return {automation_ids: count('[data-automation-id]', 'data-automation-id'),
+          fkit_ids: count('[data-fkit-id]', 'data-fkit-id').length,
+          list_buttons: btns.length, inputs: [...document.querySelectorAll('input:not([type=hidden]), textarea')].filter(vis).length,
+          list_button_ancestors: btns.slice(0, 5).map(chain)};
+}
+"""
+
+
+def _log_label(label):
+    """A field's label for the debug file only when it's a short field name ("Degree", "Postal Code"); a longer
+    label is a question, and question text is never logged (the field id identifies it)."""
+    s = " ".join(str(label or "").split())
+    return s if len(s) <= 30 else None
+
+
+def _short(label, n=40):
+    """A short version of a question for logs and the terminal (never the whole question text)."""
+    s = " ".join(str(label or "").split())
+    return s if len(s) <= n else s[:n - 1].rstrip() + "…"
+
+
 def _do_pass(con, cfg, here, page, posting, p, ask_fn, entries, resume_path, title, notes, debug_path, mem):
     """One pass over a page: read -> fill only EMPTY fields -> re-read (up to 3 rounds). Returns the Claude cost."""
     cost = 0.0
@@ -1500,11 +2282,29 @@ def _do_pass(con, cfg, here, page, posting, p, ask_fn, entries, resume_path, tit
             notes.append("the Add button for work experience/education didn't respond: add the sections yourself")
     for rnd in range(1, MAX_ROUNDS + 1):
         qs = page.evaluate(READ_JS)
-        if debug_path:  # labels, kinds and yes/no flags only: never values
+        if rnd == 1 and not qs:  # questions can load a moment after the page title: wait up to ~5 s for them
+            for _ in range(10):
+                page.wait_for_timeout(500)
+                qs = page.evaluate(READ_JS)
+                if qs:
+                    break
+        if debug_path:  # short labels, kinds and yes/no flags only: never values, never long question text
             with open(debug_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"step": title, "round": rnd, "fields": [
-                    {k: q[k] for k in ("label", "kind", "aid", "nth", "section", "required", "has_value", "invalid")}
-                    for q in qs]}) + "\n")
+                    dict({k: q[k] for k in ("kind", "aid", "attr", "nth", "section", "required", "has_value", "invalid")},
+                         label=_log_label(q["label"])) for q in qs]}) + "\n")
+        if not qs and rnd == 1:
+            print(f"   no fields found on '{title}': the page's layout (names only) was written to the debug file")
+            notes.append(f"ApplyMe found no fields on '{title}': fill it yourself")
+            if debug_path:
+                try:
+                    shape = page.evaluate(STRUCTURE_JS)
+                except Exception as e:
+                    shape = {"error": type(e).__name__}
+                with open(debug_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"no_fields_on": title, "page_structure": shape}) + "\n")
+        keys = mem.setdefault("page_keys", {}).setdefault(title, [])
+        keys += [q["key"] for q in qs if q["key"] not in keys]
         for q in qs:  # remember what was already filled before ApplyMe touched it
             if q["has_value"] and q["key"] not in mem["decided"] and q["key"] not in mem["tries"]:
                 mem["prefilled"][q["key"]] = q["label"] or q["aid"]
@@ -1519,8 +2319,10 @@ def _do_pass(con, cfg, here, page, posting, p, ask_fn, entries, resume_path, tit
         for q in todo:
             a = mem["decided"][q["key"]]
             if a.get("idle"):
+                _skip_log(mem, q, "left for you" if a.get("ask") else "no answer (left blank)")
                 continue
             if has_value(page, q):  # it got a value meanwhile (Workday filled or copied it): leave it
+                _skip_log(mem, q, "already showed a value when ApplyMe got to it")
                 continue
             _try_field(page, q, a, mem, resume_path, notes)
             acted = True
@@ -1544,6 +2346,7 @@ def _decide(con, cfg, here, page, posting, p, ask_fn, entries, title, notes, qs,
             q["options"] = mem["options"][q["key"]]
     rest = []
     signature_page = re.search(r"self.?identif|disabilit", title, re.I)
+    cc305 = None  # the Voluntary Self-Identification of Disability form (CC-305): read the page once, if needed
 
     def keep(q, value, source, note="", guess=False, ask=False):
         mem["decided"][q["key"]] = {"key": q["key"], "label": f"{q['section']}: {q['label']}" if q["section"]
@@ -1562,6 +2365,19 @@ def _decide(con, cfg, here, page, posting, p, ask_fn, entries, title, notes, qs,
             keep(q, r["value"], "resume (word for word)" if not r.get("guess") else "resume", r["note"],
                  bool(r.get("guess")), r["value"] is None and q["required"])
             continue
+        if signature_page and cc305 is None:
+            cc305 = bool(CC305_RE.search(body_text(page) or ""))
+        if cc305 and re.fullmatch(r"name|your name", engine.norm(q["label"])) and q["kind"] == "text":
+            keep(q, f"{p['name']['first']} {p['name']['last']}", "profile (CC-305 name)",
+                 "CC-305 disability form: your full name (you approved this): check it", guess=True)
+            continue
+        if cc305 and re.fullmatch(r"date|today s date|date signed", engine.norm(q["label"])):
+            keep(q, date.today().strftime("%m/%d/%Y"), "today (CC-305 date)",
+                 "CC-305 disability form: today's date: check it", guess=True)
+            continue
+        if cc305 and re.match(r"employee id", engine.norm(q["label"])):
+            keep(q, None, "left blank", "CC-305 employee ID: left blank")
+            continue
         if signature_page and re.search(r"^(name|your name|date|today'?s date|signature)", engine.norm(q["label"])):
             keep(q, None, "left for you", "signature (name/date) on the disability form: you sign it", ask=True)
             continue
@@ -1572,6 +2388,12 @@ def _decide(con, cfg, here, page, posting, p, ask_fn, entries, title, notes, qs,
         a["idle"] = a["value"] in (None, "", []) or (q["kind"] == "checkbox" and not str(a["value"]).lower()
                                                       .startswith(("y", "true", "i ")) and a["value"] is not True)
         mem["decided"][a["key"]] = a
+        if mem.get("debug") and (q["kind"] == "checkbox" or a.get("source") == "consent rule"):
+            action = "left for you" if a.get("ask") else "leave as is" if a["idle"] else \
+                "tick" if q["kind"] == "checkbox" else "pick option"
+            with open(mem["debug"], "a", encoding="utf-8") as f:
+                f.write(json.dumps({"consent_decision": str(q["aid"])[:40], "kind": q["kind"], "rule": _rule_key(a),
+                                    "action": action, "reason": _safe_reason(a, p) if a.get("ask") else None}) + "\n")
     return cost
 
 

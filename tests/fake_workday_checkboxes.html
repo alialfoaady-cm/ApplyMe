@@ -1,0 +1,81 @@
+<!doctype html>
+<!-- A fake Workday "select all that apply" page with awkward checkboxes:
+     Python      a tiny custom square over a hidden input (only the square works; the text is a plain span)
+     C, C#, C++  a combined label (normal box + label)
+     Java/JavaScript  a label-only click target (the input itself is hidden)
+     HQL/SQL     a box under an invisible overlay that swallows clicks (only Space on the focused box works)
+     HTML        unchecks itself 0.5 s after it is ticked (once; every time with #stubborn)
+     plus skills Ali doesn't have, "None of the above", a tools group with an in-progress skill, a frameworks group
+     where only "None of the above" fits, two "list your languages" text questions, a "Clear selections" button,
+     an "I certify" box and a stray Submit button that must never be touched.
+     T counts box changes, other clicks, Submit clicks, Enter, typed keys / Space outside the right places. -->
+<html><head><meta charset="utf-8"><style>
+  .row { position: relative; margin: 4px 0; height: 22px; display: flex; align-items: center; gap: 6px; }
+  .sq { width: 14px; height: 14px; border: 1px solid #333; display: inline-block; cursor: pointer; }
+  .sq.on { background: #0a6; }
+  .overlay { position: absolute; inset: 0; z-index: 5; background: transparent; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 4 of 6 Application Questions 2 of 2</div>
+<div id="page"></div>
+<button id="stray">Submit</button>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {boxes: {}, other: 0, submit: 0, enters: 0, typed: 0, badSpace: 0, overlay: 0, cert: 0, resets: 0};
+const STUBBORN = location.hash === '#stubborn';
+const isBox = e => e && e.matches && e.matches('input[type=checkbox], [role=checkbox]');
+const isText = e => e && e.matches && e.matches('textarea, input[type=text]');
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter') T.enters++;
+  else if (e.key === ' ' && !isBox(e.target)) T.badSpace++;
+  else if (e.key.length === 1 && e.key !== ' ' && !isText(e.target)) T.typed++;
+}, true);
+const LANGS = ['Python', 'C, C#, C++', 'Java/JavaScript', 'HQL/SQL', 'HTML', 'R', 'PostgreSQL', 'MariaDB', 'Oracle',
+               'Spark', 'Scala', 'Kotlin', 'SpringBoot', 'Node.js', 'C', 'None of the above'];
+const TOOLS = ['Docker', 'Discord bot development', 'Kubernetes'];
+const FW = ['Django', 'Spring Boot', 'Ruby on Rails', 'None of the above'];
+const plain = (g, i, o) => `<div class="row"><input type="checkbox" id="${g}-${i}"><label for="${g}-${i}">${o}</label></div>`;
+const row = (g, i, o) => {
+  if (g === 'lang' && o === 'Python')   // tiny square over a hidden input; the text is NOT a label
+    return `<div class="row"><input type="checkbox" id="${g}-${i}" style="display:none" aria-labelledby="${g}-${i}-t">` +
+           `<span class="sq" id="${g}-${i}-sq"></span><span id="${g}-${i}-t">${o}</span></div>`;
+  if (g === 'lang' && o === 'Java/JavaScript')   // label-only: the input is hidden
+    return `<div class="row"><input type="checkbox" id="${g}-${i}" style="display:none"><label for="${g}-${i}">${o}</label></div>`;
+  if (g === 'lang' && o === 'HQL/SQL')   // an invisible layer over the whole row swallows every click
+    return `<div class="row"><input type="checkbox" id="${g}-${i}"><label for="${g}-${i}">${o}</label><div class="overlay" id="ov"></div></div>`;
+  return plain(g, i, o);
+};
+const group = (g, q, opts) => `<div data-automation-id="formField-${g}"><fieldset><legend>${q}</legend>` +
+  opts.map((o, i) => row(g, i, o)).join('') + `<button type="button" id="clear-${g}">Clear selections</button></fieldset></div>`;
+document.getElementById('page').innerHTML =
+  group('lang', 'Which of the following programming languages do you have experience with? (Select all that apply)', LANGS) +
+  group('tools', 'Which of these tools have you used? (Select all that apply)', TOOLS) +
+  group('fw', 'Which frameworks have you worked with? (Select all that apply)', FW) +
+  `<div data-automation-id="formField-progLangs"><label for="pl">Please list the programming languages you know.</label><textarea id="pl"></textarea></div>` +
+  `<div data-automation-id="formField-spoken"><label for="sp">Which languages do you speak?</label><input type="text" id="sp"></div>` +
+  `<div data-fkit-id="primaryQuestionnaire--cert0a1b"><input type="checkbox" id="cert"><label for="cert">I certify that my answers are true</label></div>`;
+const groups = {lang: LANGS, tools: TOOLS, fw: FW};
+for (const [g, opts] of Object.entries(groups)) {
+  opts.forEach((o, i) => document.getElementById(`${g}-${i}`).addEventListener('change', e =>
+    (T.boxes[g] = T.boxes[g] || {})[o] = e.target.checked));
+  document.getElementById('clear-' + g).onclick = () => T.other++;
+}
+// Python: only the square ticks the hidden box
+const pyBox = document.getElementById('lang-0'), pySq = document.getElementById('lang-0-sq');
+pySq.onclick = () => { pyBox.checked = !pyBox.checked; pySq.classList.toggle('on', pyBox.checked);
+                       pyBox.dispatchEvent(new Event('change')); };
+document.getElementById('ov').onclick = () => T.overlay++;
+// HTML: the page unticks it 0.5 s after it is ticked (once, or always with #stubborn)
+const html = document.getElementById('lang-4');
+html.addEventListener('change', () => { if (html.checked && (STUBBORN || !T.resets))
+  setTimeout(() => { T.resets++; html.checked = false; html.dispatchEvent(new Event('change')); }, 500); });
+document.getElementById('cert').addEventListener('change', () => T.cert++);
+document.getElementById('stray').onclick = () => T.submit++;
+document.getElementById('next').onclick = () => {
+  window.SAVED = {};
+  for (const [g, opts] of Object.entries(groups)) SAVED[g] = opts.filter((o, i) => document.getElementById(`${g}-${i}`).checked);
+  SAVED.progLangs = document.getElementById('pl').value;
+  SAVED.spoken = document.getElementById('sp').value;
+  document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                            '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

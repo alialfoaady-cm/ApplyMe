@@ -1,0 +1,82 @@
+<!doctype html>
+<!-- A fake multi-page Workday application for auto-advance: My Information -> My Experience -> Application
+     Questions -> Voluntary Disclosures -> Self Identify -> Review (with a Submit button that must never be clicked).
+     Save and Continue only moves on when every required field on the page has a value.
+     #missing  My Information also asks a required "Employee Badge Number" nobody can answer (left for Ali)
+     #unknown  after My Experience comes "Take an Assessment", a page ApplyMe doesn't know
+     #sign     Self Identify also has the Name / Date signature fields (left for Ali)
+     T counts Save and Continue clicks, Submit clicks, Enter, and the pages shown. -->
+<html><head><meta charset="utf-8"><style>
+  .q { margin: 8px 0; } [role=listbox] { border: 1px solid #888; position: absolute; background: #fff; }
+  [role=option] { padding: 2px 8px; cursor: pointer; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep" id="step"></div>
+<div id="page"></div>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {next: 0, submit: 0, enters: 0, shown: []};
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; }, true);
+const H = location.hash;
+const text = (id, label, req = true) => `<div class="q" data-automation-id="formField-${id}"><label for="i-${id}">${label}${req ? '*' : ''}</label>` +
+  `<input type="text" id="i-${id}" ${req ? 'data-req="1"' : ''}></div>`;
+const yesno = (id, label) => `<div class="q" data-automation-id="formField-${id}"><label for="b-${id}">${label}*</label>` +
+  `<button type="button" id="b-${id}" aria-haspopup="listbox" aria-controls="l-${id}" data-req="1">Select One</button></div>`;
+const box = (id, label) => `<div class="q" data-automation-id="formField-${id}"><input type="checkbox" id="c-${id}" data-req="1">` +
+  `<label for="c-${id}">${label}</label></div>`;
+const pick = (id, label, opts) => `<div class="q" data-automation-id="formField-${id}"><label for="b-${id}">${label}*</label>` +
+  `<button type="button" id="b-${id}" aria-haspopup="listbox" aria-controls="l-${id}" data-req="1" data-opts="${opts.join('|')}">Select One</button></div>`;
+const radios = (id, label, opts) => `<div class="q" data-automation-id="formField-${id}"><fieldset><legend>${label}*</legend>` +
+  opts.map((o, i) => `<div><input type="radio" name="${id}" id="r-${id}-${i}" data-req="${id}"><label for="r-${id}-${i}">${o}</label></div>`).join('') +
+  `</fieldset></div>`;
+let PAGES = [
+  ['My Information', () => text('legalName--firstName', 'First Name') + text('legalName--lastName', 'Last Name') +
+                          (H === '#missing' ? text('badgeNumber', 'Employee Badge Number') : '') +
+                          (H === '#dropdowns' ? pick('source', 'How Did You Hear About Us?',
+                                                     ['Job Board', 'Company Website', 'LinkedIn', 'Referral', 'Other']) +
+                                                pick('country', 'Country', ['Canada', 'Mexico', 'United States of America']) : '')],
+  ['My Experience', () => text('phoneNumber', 'Phone Number')],
+  ['Application Questions', () => yesno('eligible', 'Are you legally eligible to work in the U.S.?')],
+  ['Voluntary Disclosures', () => box('acceptTermsAndAgreements', 'Yes, I have read and consent to the terms and conditions')],
+  ['Self Identify', () => radios('disabilityStatus', 'Disability status: please check one of the boxes below',
+       ['Yes, I have a disability (or previously had one)', 'No, I do not have a disability', "I don't wish to answer"]) +
+     (H === '#sign' ? text('name', 'Name') + text('dateSignedOn', 'Date') : '')],
+  ['Review', () => '<p>Please review your application.</p>'],
+];
+if (H === '#unknown') PAGES.splice(2, 0, ['Take an Assessment', () => '<p>Click below to start the assessment.</p>']);
+let at = 0;
+function show() {
+  const [name, body] = PAGES[at];
+  T.shown.push(name);
+  document.getElementById('step').textContent = `current step ${at + 1} of ${PAGES.length} ${name}`;
+  document.getElementById('page').innerHTML = body();
+  const next = document.getElementById('next');
+  next.textContent = name === 'Review' ? 'Submit' : 'Save and Continue';
+  if (H === '#clears' && name === 'My Information') {  // the page wipes First Name once, a moment after it is typed
+    const fn = document.getElementById('i-legalName--firstName');
+    fn.addEventListener('blur', () => { if (!T.cleared) setTimeout(() => { T.cleared = 1; fn.value = ''; }, 700); });
+  }
+  for (const b of document.querySelectorAll('button[aria-haspopup]')) b.onclick = () => {
+    document.querySelectorAll('[role=listbox]').forEach(e => e.remove());
+    const l = document.createElement('div'); l.setAttribute('role', 'listbox'); l.id = b.getAttribute('aria-controls');
+    for (const o of (b.dataset.opts ? b.dataset.opts.split('|') : ['Yes', 'No'])) { const d = document.createElement('div'); d.setAttribute('role', 'option'); d.textContent = o;
+      d.onclick = () => { b.textContent = o; l.remove(); }; l.appendChild(d); }
+    document.body.appendChild(l);
+  };
+}
+function filled() {
+  return [...document.querySelectorAll('[data-req]')].every(e =>
+    e.type === 'radio' ? !!document.querySelector(`input[name="${e.name}"]:checked`) :
+    e.type === 'checkbox' ? e.checked : e.tagName === 'BUTTON' ? e.textContent !== 'Select One' : !!e.value.trim());
+}
+document.getElementById('next').onclick = () => {
+  if (PAGES[at][0] === 'Review') { T.submit++; return; }
+  T.next++;
+  for (const e of document.querySelectorAll('[data-automation-id=errorMessage]')) e.remove();
+  if (!filled()) {
+    document.getElementById('page').insertAdjacentHTML('afterbegin', '<div data-automation-id="errorMessage">Error: required</div>');
+    return;
+  }
+  at++; show();
+};
+show();
+</script></body></html>

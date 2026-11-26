@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- A fake Workday "Self Identify" page with the CC-305 "Voluntary Self-Identification of Disability" form, like
+     Aptiv's: Language (already set), Name, Employee ID, a Workday month/day/year date (display layers over the
+     inputs), the three disability boxes, and an "I certify" box that must be left for Ali.
+     T counts box changes, certify changes, Enter and Submit clicks. -->
+<html><head><meta charset="utf-8"><style>
+  .d { position: relative; display: inline-block; width: 60px; height: 22px; margin-right: 4px; }
+  .d input { position: absolute; inset: 0; } .d div { position: absolute; inset: 0; background: #eee; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 6 of 7 Self Identify</div>
+<div id="page">
+  <h2>Voluntary Self-Identification of Disability</h2>
+  <p>Form CC-305, Page 1 of 1, OMB Control Number 1250-0005, Expires 04/30/2026</p>
+  <div data-automation-id="formField-disabilityForm"><label for="lang">Language*</label>
+    <button id="lang" type="button" aria-haspopup="listbox">English</button></div>
+  <div data-automation-id="formField-name"><label for="nm">Name*</label><input type="text" id="nm"></div>
+  <div data-automation-id="formField-employeeId"><label for="eid">Employee ID (if applicable)</label><input type="text" id="eid"></div>
+  <div data-automation-id="formField-dateSignedOn"><label>Date*</label><div data-automation-id="dateSectionWrapper">
+    <span class="d"><input id="dm" data-automation-id="dateSectionMonth-input"><div data-automation-id="dateSectionMonth-display" data-for="dm">MM</div></span>
+    <span class="d"><input id="dd" data-automation-id="dateSectionDay-input"><div data-automation-id="dateSectionDay-display" data-for="dd">DD</div></span>
+    <span class="d"><input id="dy" data-automation-id="dateSectionYear-input"><div data-automation-id="dateSectionYear-display" data-for="dy">YYYY</div></span>
+  </div></div>
+  <div data-automation-id="formField-disabilityStatus"><fieldset><legend>Please check one of the boxes below:*</legend>
+    <div><input type="checkbox" id="d0"><label for="d0">Yes, I have a disability, or have had one in the past</label></div>
+    <div><input type="checkbox" id="d1"><label for="d1">No, I do not have a disability and have not had one in the past</label></div>
+    <div><input type="checkbox" id="d2"><label for="d2">I do not want to answer</label></div>
+  </fieldset></div>
+  <div data-automation-id="formField-certify"><input type="checkbox" id="cert">
+    <label for="cert">I certify that the information I have provided is true and correct.</label></div>
+</div>
+<button id="stray">Submit</button>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {boxes: [], cert: 0, enters: 0, submit: 0};
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; }, true);
+for (const d of document.querySelectorAll('[data-for]')) d.onclick = () => { d.style.display = 'none'; document.getElementById(d.dataset.for).focus(); };
+['d0', 'd1', 'd2'].forEach(id => document.getElementById(id).addEventListener('change', e => T.boxes.push([id, e.target.checked])));
+document.getElementById('cert').addEventListener('change', () => T.cert++);
+document.getElementById('stray').onclick = () => T.submit++;
+document.getElementById('next').onclick = () => {
+  const v = id => document.getElementById(id).value;
+  window.SAVED = {name: v('nm'), employeeId: v('eid'), date: `${v('dm')}/${v('dd')}/${v('dy')}`,
+                  language: document.getElementById('lang').textContent,
+                  boxes: ['d0', 'd1', 'd2'].map(id => document.getElementById(id).checked),
+                  cert: document.getElementById('cert').checked};
+  if (!SAVED.name || SAVED.date.length !== 10 || !SAVED.boxes.some(Boolean)) return;
+  document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 7 of 7 Review</div>' +
+                            '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

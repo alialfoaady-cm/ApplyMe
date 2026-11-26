@@ -67,6 +67,44 @@ highlights:
   - "Example: part-time job experience"
 # Autofill answers, used first (free). "ask" = words that identify the question.
 form_answers:
+  # High-risk Yes/No questions (matched by meaning: any of these phrases in the question). yes_no: strict = only an
+  # option that clearly IS Yes / No is picked, otherwise the field is left for you. Always in the double-check box.
+  - topic: work eligibility
+    ask: [eligible to work, legally eligible, authorized to work, authorised to work, legally authorized,
+          legally authorised, right to work, work authorization, permitted to work, allowed to work]
+    answer: "Yes"
+    yes_no: strict
+  - topic: sponsorship
+    ask: [sponsorship, sponsor, visa sponsorship, require a visa, need a visa, immigration sponsorship,
+          employment visa, h-1b, h1b]
+    answer: "No"
+    yes_no: strict
+  - topic: enrollment status
+    ask: [class status, enrollment status, enrollment class, class standing, academic standing, year in school,
+          academic level, student status, class level, current class]
+    match: contains_all          # the ONE option whose label contains all these words
+    words: [Undergraduate, Sophomore]
+  - topic: coding assessment
+    ask: [coding assessment, technical assessment, online assessment, coding challenge, virtual assessment,
+          programming assessment, coding test, hackerrank, codesignal]
+    answer: "Yes"
+    yes_no: strict
+  - topic: expected degree completion
+    ask: [complete your current degree, complete your degree, completion of your degree, degree completion,
+          expect to complete, expected to complete, expected graduation, anticipated graduation, expected to graduate,
+          graduation date, expect to graduate]
+    match: date_range            # the ONE option whose date range contains education end (May 2028)
+  - topic: government official
+    ask: [government official, government officials, public official, government employee, government position,
+          government entity, government agency, foreign official, political office, politically exposed,
+          served in government, held a government]
+    answer: "No"
+    yes_no: strict
+  - topic: ability to influence decisions
+    ask: [ability to influence, able to influence, influence decisions, influence the decision, influence any decision,
+          influence the award, decision making authority, decision-making authority]
+    answer: "No"
+    yes_no: strict
   - ask: [major, field of study, area of study, discipline, program of study]
     answer: Computer Science
     fallback: [Computer Information Systems]   # used if "Computer Science" isn't an option
@@ -108,8 +146,19 @@ form_answers:
     answer: FROM_PROFILE                      # only from `emergency_contact:` below; if missing, left for you
   # Consent rules (checked in this order). Confirming a FACT about yourself ("I certify...") always pauses.
   - consent: marketing
-    ask: [marketing, promotional, promotions, newsletter, newsletters, talent community, special offers, advertising]
+    ask: [marketing, promotional, promotions, newsletter, newsletters, special offers, advertising]
     answer: "No"
+  - consent: other job opportunities / keep my profile
+    ask: [other job opportunities, other opportunities, future opportunities, future job opportunities,
+          other positions, future positions, other roles, future roles, other jobs, future jobs, keep my profile,
+          retain my profile, keep my application, retain my application, talent community, talent pool,
+          talent network, consider me for other, contact me about other]
+    answer: "Yes"
+  - consent: screening of me as an applicant (restricted party / sanctions / background check)
+    ask: [restricted party screening, denied party screening, prohibited party screening, sanctions screening,
+          sanctions, export control, watchlist, watchlists, background check, background screening,
+          background investigation, hiring compliance, compliance screening]
+    answer: "Yes"
   - consent: texts/SMS for application updates
     ask: [sms, text message, text messages, texts, text me, by text, via text, mobile messages]
     answer: "Yes"
@@ -119,10 +168,65 @@ form_answers:
     answer: "Yes"
   - consent: data/privacy/processing
     ask: [privacy, personal data, personal information, data processing, processing of my, process my,
-          processing my, my data, my information, gdpr, data protection, retain my, retention, store my, ccpa]
+          processing my, my data, my information, gdpr, data protection, retain my, retention, store my, ccpa,
+          your data, your personal data, your information, data to be processed, data being processed,
+          be processed, further processed]
+    answer: "Yes"
+  - consent: updates about this application
+    ask: [updates about my application, application updates, updates on my application, updates regarding my application,
+          status of my application, application status, about my application, regarding my application,
+          about this application, regarding this application, contact me about my application,
+          updates about your application, status of your application, about your application,
+          regarding your application]
+    answer: "Yes"
+  - consent: terms and conditions / agreement for this application
+    ask: [terms and conditions, terms conditions, terms of use, terms of service, i have read and agree,
+          have read and agree, have read and consent, read and accept, agree to the terms, consent to the terms,
+          accept the terms, i agree, i accept, i consent, i acknowledge, acknowledge,
+          have read the terms, read the terms, the terms, terms, privacy policy, privacy notice, applicant privacy,
+          data processing notice]
     answer: "Yes"
 
 # Optional: forms only fill emergency-contact name/relationship from here (never guessed).
 # emergency_contact:
 #   name: ""
 #   relationship: ""
+
+# Skills (used for "select all that apply" skill boxes and "list your languages" text questions). ONLY what you
+# really have. confirmed = on your resume; built = things you built (checked against this repo by
+# `python applyme.py skills`); in_progress = claimed only when a question names it, always flagged for you.
+# Remove the # signs and fill in your own:
+# skills:
+#   confirmed:
+#     languages: [Python]
+#     frameworks_libraries: [Flask]
+#     hardware_systems: [Linux]
+#     spoken_languages: [English (fluent)]
+#   built:
+#     languages: [SQL]
+#     tools: [SQLite, Git]
+#   in_progress:
+#     tools: [Discord bot development]
+
+# Gender / protected veteran status for Voluntary Disclosures (strict: only an option that clearly means it,
+# never "decline"; otherwise left for you). To use, add entries like these under form_answers: (your own answers)
+#  - topic: gender
+#    ask: [what is your gender, your gender, gender]
+#    match: eeo_gender
+#    answer: Male            # or Female
+#  - topic: protected veteran status
+#    ask: [veteran status, protected veteran, veteran]
+#    match: eeo_veteran
+#    answer: not a veteran
+
+# Current / most recent employer for "Who is your current or most recent employer?" text boxes. Add under form_answers:
+#  - employer: current
+#    ask: [current employer, most recent employer]
+#    answer: "Your Employer Inc."     # without it, ApplyMe uses your resume's latest job as a double-check guess
+
+# Disability (the CC-305 "Voluntary Self-Identification of Disability" form). Add under form_answers to let ApplyMe
+# tick the box (it also fills that form's Name and today's Date):
+#  - topic: disability
+#    ask: [disability status, have a disability, check one of the boxes, self-identification of disability]
+#    match: eeo_disability
+#    answer: "No"          # ticks "No, I do not have a disability and have not had one in the past"

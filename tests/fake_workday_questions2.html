@@ -1,0 +1,71 @@
+<!doctype html>
+<!-- A fake Workday "Application Questions 2 of 2" page like GM's: click-dropdown questions (Select One buttons whose
+     list opens as a popup linked by aria-controls) in data-fkit-id wrappers, including the long sponsorship wordings
+     that ALSO mention "work authorization" and "eligible", a class-status list, a graduation-date list in ranges,
+     and two "select all that apply" checkbox groups with "None of the above". A "Clear selections" button and an
+     "I certify" box must never be touched. T counts picks, checkbox changes, other clicks, typed keys and Enter. -->
+<html><head><meta charset="utf-8"><style>
+  .q { margin: 10px 0; } [role=listbox] { border: 1px solid #888; position: absolute; background: #fff; }
+  [role=option] { padding: 2px 8px; cursor: pointer; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 4 of 6 Application Questions 2 of 2</div>
+<div id="page"></div>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {picks: {}, boxes: {}, other: 0, typed: 0, enters: 0, cert: 0};
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; else if (e.key.length === 1 && e.key !== ' ') T.typed++; }, true);
+let list = null;
+const closeList = () => { if (list) { list.remove(); list = null; } };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+const YN = ['Yes', 'No'];
+const D = [
+  ['eligible', 'Are you legally eligible to work in the U.S.?', YN],
+  ['presentSponsor', 'Do you presently require immigration sponsorship (for example H-1B, TN, OPT/CPT or STEM OPT extension) ' +
+     'from an employer to obtain or maintain work authorization in the United States, or are you only eligible to work ' +
+     'in the United States with employer sponsorship?', YN],
+  ['futureSponsor', 'Will you in the future require immigration sponsorship (for example H-1B, TN, OPT/CPT or STEM OPT ' +
+     'extension) from an employer to obtain or maintain work authorization in the United States, or to remain eligible to work?', YN],
+  ['enrollment', 'What is your current enrollment class status?',
+     ['Undergraduate - Freshman', 'Undergraduate - Sophomore', 'Undergraduate - Junior', 'Undergraduate - Senior',
+      'Graduate - Masters', 'Graduate - PhD']],
+  ['assessment', 'If selected, are you willing to take a virtual coding assessment?', YN],
+  ['completion', 'When do you expect to complete your current degree program?',
+     ['January-March 2028', 'April-June 2028', 'July-September 2028', 'October-December 2028', '2030 or later']],
+];
+const G = [
+  ['languages', 'Which of the following programming languages do you have experience with? (Select all that apply)',
+     ['Python', 'C, C#, C++', 'Java/JavaScript', 'Go', 'Rust', 'SQL', 'None of the above']],
+  ['tools', 'Which of these tools have you used? (Select all that apply)', ['Docker', 'Kubernetes', 'Terraform', 'None of the above']],
+];
+const fk = id => `data-fkit-id="primaryQuestionnaire--${id}0a1b2c3d4e5f"`;
+document.getElementById('page').innerHTML =
+  D.map(([id, text]) => `<div class="q" ${fk(id)}><label for="btn-${id}">${text}*</label>` +
+    `<button id="btn-${id}" type="button" aria-haspopup="listbox" aria-controls="list-${id}">Select One</button></div>`).join('') +
+  G.map(([id, text, opts]) => `<div class="q" ${fk(id)}><fieldset><legend>${text}*</legend>` +
+    opts.map((o, i) => `<div><input type="checkbox" id="${id}-${i}"><label for="${id}-${i}">${o}</label></div>`).join('') +
+    `<button type="button" class="clear" id="clear-${id}">Clear selections</button></fieldset></div>`).join('') +
+  `<div class="q" ${fk('cert')}><input type="checkbox" id="cert"><label for="cert">I certify that my answers are true</label></div>`;
+for (const [id, , opts] of D) {
+  const b = document.getElementById('btn-' + id);
+  b.onclick = () => { closeList();
+    list = document.createElement('div'); list.setAttribute('role', 'listbox'); list.id = 'list-' + id;
+    for (const o of opts) { const d = document.createElement('div'); d.setAttribute('role', 'option'); d.textContent = o;
+      d.onclick = () => { T.picks[id] = (T.picks[id] || 0) + 1; b.textContent = o; closeList(); }; list.appendChild(d); }
+    document.body.appendChild(list); };
+}
+for (const [id, , opts] of G) {
+  opts.forEach((o, i) => document.getElementById(`${id}-${i}`).addEventListener('change', e =>
+    (T.boxes[id] = T.boxes[id] || {})[o] = e.target.checked));
+  document.getElementById('clear-' + id).onclick = () => T.other++;
+}
+document.getElementById('cert').addEventListener('change', () => T.cert++);
+document.getElementById('next').onclick = () => {
+  window.SAVED = Object.fromEntries(D.map(([id]) => [id, document.getElementById('btn-' + id).textContent]));
+  for (const [id, , opts] of G) SAVED[id] = opts.filter((o, i) => document.getElementById(`${id}-${i}`).checked);
+  for (const e of document.querySelectorAll('[data-automation-id=errorMessage]')) e.remove();
+  const bad = D.filter(([id]) => SAVED[id] === 'Select One').length + G.filter(([id]) => !SAVED[id].length).length;
+  if (!bad) document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                                      '<button data-automation-id="pageFooterNextButton">Submit</button>';
+  else document.getElementById('page').insertAdjacentHTML('afterbegin', '<div data-automation-id="errorMessage">Error: required</div>');
+};
+</script></body></html>

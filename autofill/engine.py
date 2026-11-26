@@ -249,7 +249,8 @@ DEGREE_Q_RE = re.compile(r"\bdegree\b")
 def is_degree_q(q):
     """'Degree' (which degree you're earning), not 'Degree status', 'more than one degree?' or a Yes/No question."""
     L = norm((q or {}).get("label", ""))
-    return bool(DEGREE_Q_RE.search(L)) and not re.search(r"\b(status|actual|expected|highest|level|completed)\b", L) \
+    return bool(DEGREE_Q_RE.search(L)) and not re.search(r"\b(status|actual|expect\w*|highest|level|complet\w*|"
+                                                        r"graduat\w*|when|date)\b", L) \
         and not MULTI_EDU_RE.search(L) and not is_yes_no((q or {}).get("options"))
 
 
@@ -396,7 +397,11 @@ def profile_answer(q, p):
     """Return (value, exact) from profile.yaml, or None if the profile doesn't cover this question."""
     r = _profile_answer(q, p)
     # A yes/no question must get a yes/no answer; otherwise the profile didn't really cover it.
-    if r and is_yes_no(q.get("options")) and (not r[1] or norm(str(r[0])).split(" ")[0] not in ("yes", "no")):
+    # Exception: an EEO "don't wish to answer" from the profile is a real answer, also on lists worded "Yes, I have a
+    # disability..." / "No, I don't..." / "I don't wish to answer".
+    declined = r and r[1] and r[0] in (q.get("options") or []) and DECLINE.search(str(r[0]))
+    if r and not declined and is_yes_no(q.get("options")) and \
+            (not r[1] or norm(str(r[0])).split(" ")[0] not in ("yes", "no")):
         return None  # a "closest option" pick on a Yes/No question means the profile didn't answer it
     return r
 
@@ -573,13 +578,26 @@ def _start_answer(q, fa, p):
 # ---------------------------------------------------------------- consent rules (form_answers with consent: true)
 # Confirming a FACT about Ali (eligibility, legal status, "true and accurate", signatures) is never a consent:
 # those always pause for Ali (hard rule 3).
-CERT_RE = re.compile(r"\bcertif(y|ies)\b|\battest|\bi confirm\b|confirm (that|the)|true (and|,) (accurate|complete|correct)|"
-                     r"accurate and complete|eligib|legally|legal status|authori[sz]ed to work|work authori[sz]ation|"
-                     r"citizen|immigration|\bvisa\b|sponsor|signature|e-?sign|under penalty|background check|"
-                     r"drug (test|screen)", re.I)
+# A box that makes Ali confirm a FACT is never a consent (it pauses for him). Strong wording counts anywhere in the
+# question; fact topics (eligibility, citizenship, disability...) count only in the box's OWN label, because a terms
+# paragraph above a box often just mentions them ("we use race, gender, veteran and disability data to...").
+CERT_STRONG = re.compile(r"\bcertif(y|ies)\b|\battest|\bi confirm\b|confirm (that|the)|true (and|,) (accurate|complete|"
+                         r"correct)|accurate and complete|signature|e-?sign|under penalty", re.I)
+# Consent to screening of Ali as an applicant (restricted / denied party, sanctions, export control, background
+# check, hiring-compliance processing): ALWAYS a consent (Ali, Nov 2026), even if it also says "I confirm my
+# information is accurate" or mentions eligibility. Only a real certification / attestation / signature still goes to Ali.
+SCREENING_RE = re.compile(r"\b(restricted|denied|prohibited) part(y|ies) screening|\bsanctions? (screening|lists?|"
+                          r"databases?|check\w*)|\bexport[- ]control\w* (screening|check\w*)|\bwatch ?lists?\b|"
+                          r"\bbackground (check|screening|investigation)s?\b|\bhiring compliance\b|"
+                          r"\bcompliance screening\b", re.I)
+CERT_HARD = re.compile(r"\bcertif(y|ies)\b|\battest|signature|e-?sign|under penalty|true (and|,) (accurate|complete|"
+                       r"correct)", re.I)
+CERT_TOPIC = re.compile(r"eligib|legally|legal status|authori[sz]ed to work|work authori[sz]ation|citizen|immigration|"
+                        r"\bvisa\b|sponsor|background check|drug (test|screen)|disabilit", re.I)
 CONSENT_CTX = re.compile(r"consent|agree|opt[ -]?(in|out)|permission|allow|authori[sz]e|accept|acknowledge|receive|"
                          r"may (we|contact)|can we|\bjoin\b|\bokay\b|\bok\b|subscribe|sign (me )?up|would you like|wish to|"
-                         r"i understand|by (checking|submitting|clicking)", re.I)
+                         r"i understand|by (checking|submitting|clicking)|\b(have|has)( you)? (read|reviewed)\b|\bi read\b|"
+                         r"\bread and (agree|accept|understand|acknowledge|consent)", re.I)
 NO_WORDS = re.compile(r"\b(no|not|don'?t|do not|decline|opt out|unsubscribe|disagree|refuse)\b", re.I)
 
 
@@ -595,24 +613,36 @@ def _consent_option(want, opts):
 
 
 def consent_answer(q, p):
-    """Data/privacy, AI-notetaker/recording, SMS (Yes) and marketing (No) consents. None = not a consent."""
+    """Consents from profile.yaml form_answers `consent:` entries, in order: marketing (No), texts/SMS (Yes),
+    AI notetaker (Yes), data/privacy (Yes), updates about this application (Yes), terms and conditions / "I have
+    read and agree" / "I consent" / "I acknowledge" for this application (Yes). For a single checkbox the box's own
+    label is matched first, then the whole question. None = not a consent, or a box that confirms a FACT about Ali
+    ("I certify...", "true and accurate", eligibility, disability...): those always go to Ali."""
+    own = q.get("box_label") or (q["label"] if q.get("kind") == "checkbox" else "")
     text = f"{q['label']} {q.get('description') or ''}"
-    if CERT_RE.search(text) or not CONSENT_CTX.search(f"{text} {' '.join(q.get('options') or [])}"):
+    if not CONSENT_CTX.search(f"{text} {own} {' '.join(q.get('options') or [])}"):
+        return None
+    screening = SCREENING_RE.search(f"{text} {own}")
+    if screening:  # screening of Ali as an applicant: a consent, unless it ALSO makes him certify/attest/sign
+        if CERT_HARD.search(f"{text} {own}"):
+            return None
+    elif CERT_STRONG.search(f"{text} {own}") or CERT_TOPIC.search(own or text):
         return None
     for topic, rx in ASK_ALI:  # salary, criminal history, non-compete, GPA always go to Ali
-        if topic != "legal attestation" and rx.search(text):
+        if topic != "legal attestation" and rx.search(text) and not (screening and topic == "criminal history"):
             return None
-    t = norm(text)
-    for fa in p.get("form_answers", []):
-        if not fa.get("consent") or not any(re.search(rf"\b{re.escape(norm(k))}\b", t) for k in fa.get("ask", [])):
-            continue
-        want = "Yes" if str(fa.get("answer")).lower().startswith("y") else "No"
-        why = f"consent rule: {fa.get('consent')} -> {want}"
-        opts = q.get("options") or []
-        if q["kind"] == "checkbox" or not opts:
-            return want, True, why  # checkbox: Yes = tick it, No = leave it unticked
-        opt, exact = _consent_option(want, opts)
-        return opt, exact, why
+    for scope in ([own] if own else []) + [text]:
+        t = norm(scope)
+        for fa in p.get("form_answers", []):
+            if not fa.get("consent") or not any(re.search(rf"\b{re.escape(norm(k))}\b", t) for k in fa.get("ask", [])):
+                continue
+            want = "Yes" if str(fa.get("answer")).lower().startswith("y") else "No"
+            why = f"consent rule: {fa.get('consent')} -> {want}"
+            opts = q.get("options") or []
+            if q["kind"] == "checkbox" or not opts:
+                return want, True, why  # checkbox: Yes = tick it, No = leave it unticked
+            opt, exact = _consent_option(want, opts)
+            return opt, exact, why
     return None
 
 
@@ -684,12 +714,278 @@ def phone_rule(q, p):
 
 
 # ---------------------------------------------------------------- 2. form_answers
+# HARD RULE: any question about sponsorship / visas / immigration support is answered No, checked BEFORE the
+# "eligible to work" rule (GM's sponsorship questions also say "work authorization" and "eligible"). The short
+# acronyms (OPT, CPT, TN) only count in capitals, so "opt in" / "opt out" consents are never caught.
+SPONSOR_RE = re.compile(r"(?i:\bsponsor\w*|\bvisas?\b|\bh-?1-?b\b|\bj-?1\b|employer of record|immigration support|"
+                        r"immigration (status|petition|filing))|\b(?:OPT|CPT|TN|STEM OPT)\b")
+MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+               "november", "december"]
+SEASONS = {"spring": (1, 5), "summer": (5, 8), "fall": (9, 12), "autumn": (9, 12), "winter": (12, 2)}
+
+
+def _strict_pick(opts, ok):
+    """Exactly one option passes ok(): that option. None or several: not clear."""
+    hits = [o for o in opts if ok(o)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _range_of(option):
+    """'January-March 2028' -> ((2028, 1), (2028, 3)); 'Dec 2027 - Feb 2028', 'Spring 2028', 'May 2028', '2028'.
+    None if the option has no year in it."""
+    parts = re.split(r"\s*(?:-|–|—|\bto\b|\bthrough\b|\bthru\b)\s*", str(option).lower())
+    found = []
+    for part in parts[:2]:
+        y = re.search(r"\b(19|20)\d\d\b", part)
+        m = next((i + 1 for i, n in enumerate(MONTH_NAMES) if re.search(rf"\b{n[:3]}\w*\b", part)), None)
+        s = next((v for k, v in SEASONS.items() if re.search(rf"\b{k}\b", part)), None)
+        found.append({"y": int(y.group(0)) if y else None, "m": m, "season": s})
+    if not any(x["y"] for x in found):
+        return None
+    if len(found) == 1:
+        x = found[0]
+        if x["season"]:
+            a, b = x["season"]
+            return ((x["y"] - (1 if a > b else 0), a), (x["y"], b))
+        return ((x["y"], x["m"] or 1), (x["y"], x["m"] or 12))
+    a, b = found
+    a["y"], b["y"] = a["y"] or b["y"], b["y"] or a["y"]
+    start = (a["y"], a["m"] or (a["season"] or (1, 1))[0])
+    stop = (b["y"], b["m"] or (b["season"] or (12, 12))[1])
+    return start, stop
+
+
+def option_contains_date(option, month, year):
+    r = _range_of(option)
+    return bool(r and r[0] <= (year, month or 1) <= r[1] and (month or (r[0][1] == 1 and r[1][1] == 12)))
+
+
+def disability_rule(q, p):
+    """A disability checkbox group (the CC-305 form's "Please check one of the boxes below"): the ONE box that
+    clearly means the profile.yaml form_answers `match: eeo_disability` answer, never "I do not want to answer"
+    or "Yes". Returns None (not this question) or ([option] or None, note)."""
+    opts = q.get("options") or []
+    if q.get("kind") != "multi" or not any(re.search(r"\bdisabilit", o, re.I) for o in opts):
+        return None
+    fa = next((x for x in p.get("form_answers", []) if x.get("match") == "eeo_disability"), None)
+    if not fa:
+        return None
+    o = eeo_pick(fa, opts)
+    return ([o], "disability answer from your profile (CC-305): check it") if o else \
+        (None, "no box clearly matches your disability answer")
+
+
+def strict_entry(q, p):
+    """The profile.yaml form_answers entry (yes_no: strict, or match: ...) whose `ask` phrases are in the question."""
+    L = norm(q.get("label", ""))
+    entries = [fa for fa in p.get("form_answers", []) if fa.get("yes_no") == "strict" or fa.get("match")]
+    return next((e for e in entries if any(re.search(rf"\b{re.escape(norm(k))}\b", L) for k in e.get("ask", []))), None)
+
+
+EEO_MATCHES = ("eeo_gender", "eeo_veteran", "eeo_disability")
+NOT_VETERAN_RE = re.compile(r"\bnot (a |an )?(protected )?veteran\b")
+IS_VETERAN_RE = re.compile(r"\bidentify as\b|\bi am a (protected )?veteran\b|\bclassifications?\b")
+
+
+def eeo_pick(fa, opts):
+    """Gender / protected veteran status (high-risk, strict): the ONE option that clearly means the profile answer.
+    Never a "decline / don't wish to answer" option; none or several clear options -> None (left for Ali).
+    gender Male: an option saying male/man ("Male", "Man", "Male (Gender identity)"), never female/woman/trans/non-binary.
+    veteran "not a veteran": an option saying NOT a (protected) veteran; never "I identify as one or more of the
+    classifications of protected veteran" or "I am a veteran, but not a protected veteran"."""
+    want = norm(str(fa.get("answer") or ""))
+    opts = [o for o in opts if not DECLINE.search(o)]
+    if fa.get("match") == "eeo_gender":
+        if want in ("male", "man"):
+            return _strict_pick(opts, lambda x: bool(re.search(r"\b(male|man)\b", norm(x))) and not
+                                re.search(r"\b(female|woman|trans\w*|non ?binary)\b", norm(x)))
+        if want in ("female", "woman"):
+            return _strict_pick(opts, lambda x: bool(re.search(r"\b(female|woman)\b", norm(x))) and not
+                                re.search(r"\b(trans\w*|non ?binary)\b", norm(x)))
+        return None
+    if fa.get("match") == "eeo_disability" and want.startswith("no"):
+        return _strict_pick(opts, lambda x: norm(x).startswith("no") and bool(
+            re.search(r"\b(do not|don t|dont)( currently)? have a disability\b", norm(x))))
+    if fa.get("match") == "eeo_veteran" and re.search(r"\bnot\b", want):
+        ok = [o for o in opts if NOT_VETERAN_RE.search(norm(o)) and not IS_VETERAN_RE.search(norm(o))]
+        plain = [o for o in ok if re.search(r"\bnot (a |an )?veteran\b", norm(o))]  # "not a veteran" beats
+        return plain[0] if len(plain) == 1 else ok[0] if len(ok) == 1 else None    # "not a protected veteran"
+    return None
+
+
+def yes_no_rule(q, p):
+    """Strict answers for high-risk click-dropdown questions. Checked in this order:
+    1. sponsorship / visa / immigration support -> No (hard rule, always first);
+    2. profile.yaml form_answers entries, matched by key phrases in the question:
+       `yes_no: strict` (only an option that clearly IS Yes/No), `match: contains_all` (the one option containing
+       all of `words`, e.g. Undergraduate + Sophomore), `match: date_range` (the one option whose date range contains
+       your profile education end date, e.g. May 2028 -> "April-June 2028").
+    Returns None (not one of these) or (value or None, note/reason)."""
+    opts = q.get("options") or []
+    if q["kind"] in ("text", "textarea", "multi", "checkbox"):
+        return None  # written answers and checkbox groups are not these
+    if SPONSOR_RE.search(q["label"]):
+        fa = {"topic": "sponsorship (hard rule)", "answer": "No", "yes_no": "strict"}
+    else:
+        fa = strict_entry(q, p)
+        if fa is None:
+            return None
+        if fa.get("topic") == "sponsorship":  # the sponsorship entry only ever answers via the hard rule above
+            return None
+    if not opts:
+        return None, "the list didn't open"
+    topic = fa.get("topic") or "form_answers"
+    if fa.get("match") == "contains_all":
+        words = [norm(w) for w in fa.get("words", [])]
+        o = _strict_pick(opts, lambda x: all(re.search(rf"\b{re.escape(w)}\b", norm(x)) for w in words))
+        return (o, f"from your profile ({topic}): check it") if o else (None, f"no option clearly matches ({topic})")
+    if fa.get("match") in EEO_MATCHES:
+        o = eeo_pick(fa, opts)
+        return (o, f"EEO answer from your profile ({topic}): check it") if o else \
+            (None, f"no option clearly matches your answer ({topic})")
+    if fa.get("match") == "date_range":
+        from autofill.resume_entries import month_year
+        e = p.get("education") or {}
+        my = month_year(str(e.get("end") or e.get("graduation") or ""))
+        if not my:
+            return None, "set education end in profile.yaml"
+        o = _strict_pick(opts, lambda x: option_contains_date(x, my[0], my[1]))
+        return (o, f"the option containing your education end date ({topic}): check it") if o else \
+            (None, "no option clearly contains your graduation date")
+    want = "yes" if norm(str(fa.get("answer"))).startswith("y") else "no"
+    if not is_yes_no(opts):
+        return None, "no clear Yes/No option"
+    o = _strict_pick(opts, lambda x: norm(x).split(" ")[:1] == [want])
+    return (o, f"high-risk Yes/No from your profile ({topic}): check it") if o else (None, "no clear Yes/No option")
+
+
+SKILL_Q_RE = re.compile(r"\b(skills?|languages?|programming|technolog\w*|frameworks?|tools?|software|proficien\w*|"
+                        r"experience with|familiar with|databases?|platforms?)\b")
+NONE_RE = re.compile(r"^\s*none\b|\bnone of (the )?(above|these|the following)\b|\bno experience\b")
+
+
+def is_skills_group(q):
+    """A checkbox group about skills: the question says skills/languages/tools..., or 2+ boxes are known skills."""
+    from autofill import skills
+    opts = q.get("options") or []
+    if q.get("kind") != "multi" or not opts:
+        return False
+    known = {skills.key(n) for n in skills.KNOWN}
+    return bool(SKILL_Q_RE.search(norm(q.get("label", "")))) or \
+        sum(any(skills.key(x) in known for x in skills.label_parts(o)) for o in opts) >= 2
+
+
+def skills_rule(q, p):
+    """Skills from profile.yaml `skills:` (confirmed + built; in_progress only when a box names it, flagged).
+    Checkbox groups ("select all that apply"): only boxes whose label (or one part of a grouped label like
+    "C, C#, C++" or "Java/JavaScript") is on your list; "None of the above" only when nothing else matches, never
+    with another box. Text questions like "list your programming languages": comma-separated list.
+    Returns None (not a skills question) or (value or None, note/reason)."""
+    from autofill import skills
+    if q.get("kind") in ("text", "textarea"):
+        v = skills.text_answer(q.get("label", ""), p)
+        return (v, "from your skills list in profile.yaml: check it") if v else None
+    if not is_skills_group(q):
+        return None
+    mine = skills.my_keys(p)
+    if not mine:
+        return None, "no skills list in profile.yaml yet"
+    opts = q.get("options") or []
+    nones = [o for o in opts if NONE_RE.search(norm(o))]
+    hits = [(o, skills.match(o, mine)) for o in opts if o not in nones]
+    hits = [(o, h) for o, h in hits if h]
+    if hits:
+        wip = [h[0] for _, h in hits if h[1] == "in_progress"]
+        note = "checked only boxes on your skills list: check them"
+        if wip:
+            note += "; IN-PROGRESS skill claimed (not finished, double-check): " + ", ".join(wip)
+        return [o for o, _ in hits], note
+    if len(nones) == 1:
+        return [nones[0]], "none of the boxes is on your skills list: None of the above"
+    return None, "no box matches your skills list"
+
+
+# ---------------------------------------------------------------- automated assessment tools (AEDT / AI screening)
+AUTOMATED_Q_RE = re.compile(r"automated (employment )?decision tool|automated (assessment|screening|evaluation|review)|"
+                            r"\baedt\b|\bai\b.{0,30}\b(screening|assessment|evaluat\w*|review\w*)|artificial intelligence|"
+                            r"(recruiter|human) review only|reviewed by (a )?(recruiter|human|person) only", re.I)
+HUMAN_RE = re.compile(r"\b(recruiter|recruiters|human|person|people|hiring (team|manager)|manual(ly)?)\b", re.I)
+TOOL_RE = re.compile(r"\b(automated|automation|ai|artificial intelligence|tool|algorithm\w*|software)\b", re.I)
+NEGATED_RE = re.compile(r"\b(not|without|no|opt(ing)? out|decline|exclude|instead of)\b", re.I)
+
+
+def automated_review_rule(q, p=None):
+    """Questions about an automated assessment / employment decision tool or AI screening: ALWAYS the option for
+    human-only review (recruiter / person / human only), never the one that consents to the tool. Yes/No: "do you
+    consent to the tool" -> No, "do you want recruiter-only review" -> Yes. If no option clearly means human-only,
+    the field is left for Ali. Returns None (not such a question) or (value or None, note)."""
+    label = q.get("label") or ""
+    opts = q.get("options") or []
+    if not (AUTOMATED_Q_RE.search(label) or any(AUTOMATED_Q_RE.search(o) for o in opts)):
+        return None
+    note = "automated-tool question: human-only review (standing rule): check it"
+    if q.get("kind") in ("text", "textarea", "multi", "file", "date"):
+        return None
+    if q.get("kind") == "checkbox":  # a single box: tick only if it asks for human-only review
+        human_only = HUMAN_RE.search(label) and re.search(r"\bonly\b", label) and not (
+            TOOL_RE.search(label.split("only")[0][-60:]) and not NEGATED_RE.search(label))
+        return ("Yes", note) if human_only and not re.search(r"\bconsent to (the )?(use of )?(the )?(automated|ai)\b",
+                                                             label, re.I) else (None, "no clear human-only choice")
+    if not opts:
+        return None, "the list didn't open"
+    if is_yes_no(opts):
+        L = norm(label)
+        if re.search(r"\b(consent|agree|allow|opt in|accept)\b.{0,60}\b(automated|ai|tool|artificial)", L):
+            want = "no"
+        elif re.search(r"\b(request|want|prefer|like)\b.{0,60}\b(recruiter|human|person)\b.{0,30}\bonly\b", L):
+            want = "yes"
+        else:
+            return None, "no clear human-only choice in a Yes/No question"
+        o = _strict_pick(opts, lambda x: norm(x).split(" ")[:1] == [want])
+        return (o, note) if o else (None, "no clear human-only choice")
+
+    def human_only(o):
+        return bool(HUMAN_RE.search(o)) and (not TOOL_RE.search(o) or bool(NEGATED_RE.search(o)) or
+                                             bool(re.search(r"\b(recruiter|human|person)s? only\b", o, re.I)))
+    o = _strict_pick([x for x in opts if not DECLINE.search(x)], human_only)
+    return (o, note) if o else (None, "no option clearly means human-only review")
+
+
+# ---------------------------------------------------------------- current / most recent employer
+EMPLOYER_Q_RE = re.compile(r"\b(current|most recent|present|last|recent|latest)( or (most recent|previous|last))? "
+                           r"employer\b|\bemployer'?s? (legal )?(company )?name\b|\bname of (your )?(current|most recent|"
+                           r"last|present)? ?employer\b|\bcompany name of (your )?(last|most recent|current) (job|position|role)\b",
+                           re.I)
+ASKS_PERMISSION_RE = re.compile(r"^\s*(may|can|do|does|are|is|have|has|will|would|did)\b", re.I)
+
+
+def employer_rule(q, p, entries=None):
+    """"Who is your current or most recent employer?" (text or search box only): profile.yaml form_answers entry
+    `employer: current` (the same for every company); else the latest job in resume.pdf's parsed entries, as a
+    double-check guess. Never for Yes/No questions like "May we contact your current employer?".
+    Returns None (not this question) or (value or None, exact, note)."""
+    label = q.get("label") or ""
+    if q.get("kind") not in ("text", "textarea", "combo") or not EMPLOYER_Q_RE.search(label) or \
+            ASKS_PERMISSION_RE.search(label) or is_yes_no(q.get("options")):
+        return None
+    fa = next((x for x in p.get("form_answers", []) if x.get("employer")), None)
+    if fa and fa.get("answer"):
+        return fa["answer"], True, "current / most recent employer from your profile"
+    jobs = (entries or {}).get("work_experience") or []
+    if jobs:
+        cur = [j for j in jobs if re.search(r"present|current|now", str(j.get("end") or ""), re.I)]
+        job = (cur or jobs)[0]  # the resume lists the newest job first
+        if job.get("company"):
+            return job["company"], False, "most recent employer taken from resume.pdf's latest job: check it"
+    return None, False, "no current employer in your profile or resume"
+
+
 def form_answer(q, p):
     L = norm(q["label"])
     opts = q.get("options") or []
     floor = start_floor(p)
     for fa in p.get("form_answers", []):
-        if fa.get("consent") or fa.get("phone") or not any(re.search(rf"\b{re.escape(norm(k))}\b", L) for k in fa.get("ask", [])):
+        if fa.get("consent") or fa.get("phone") or fa.get("yes_no") or fa.get("match") or fa.get("employer") or not any(re.search(rf"\b{re.escape(norm(k))}\b", L) for k in fa.get("ask", [])):
             continue  # consent entries are handled by consent_answer only
         ans = fa.get("answer")
         if fa.get("earliest"):  # start date
@@ -810,6 +1106,16 @@ def claude_answers(con, cfg, here, questions, posting_id, company_id):
 
 
 # ---------------------------------------------------------------- putting it together
+def _employer_entries(con, cfg, here):
+    """resume.pdf's parsed entries (cached per resume version), only needed when no employer is stored."""
+    try:
+        from autofill import resume_entries
+        entries, _problems, _cost = resume_entries.get(con, cfg, here)
+        return entries
+    except Exception:
+        return None
+
+
 def plan(con, cfg, here, questions, posting, fit_note, ask_fn, use_claude=True):
     """Decide every answer. ask_fn(question, topic) -> str/list/None is called for ask-Ali questions
     (None = leave it for Ali in the browser). Returns (answers, cost)."""
@@ -846,9 +1152,46 @@ def plan(con, cfg, here, questions, posting, fit_note, ask_fn, use_claude=True):
             else:
                 add(q, None, "left blank", note="unclear optional field")
             continue
-        r = consent_answer(q, p)
+        r = disability_rule(q, p)
+        if r:  # CC-305 disability boxes: always in the double-check box
+            value, note = r
+            if value:
+                add(q, value, "form_answers (disability)", guess=True, note=note)
+            else:
+                add(q, None, "left for you", ask=True, note=note)
+            continue
+        r = automated_review_rule(q, p)
+        if r:  # automated assessment tool: human-only review, always in the double-check box
+            value, note = r
+            if value:
+                add(q, value, "automated-tool rule", guess=True, note=note)
+            else:
+                add(q, None, "left for you", ask=True, note=note)
+            continue
+        stored = any(x.get("employer") and x.get("answer") for x in p.get("form_answers", []))
+        r = employer_rule(q, p, None if stored or not EMPLOYER_Q_RE.search(q["label"]) else
+                          _employer_entries(con, cfg, here))
         if r:
-            add(q, r[0], "consent rule", guess=not r[1], note=r[2])
+            value, exact, note = r
+            if value:
+                add(q, value, "profile (employer)" if exact else "resume.pdf (latest job)", guess=not exact, note=note)
+            else:
+                add(q, None, "left for you", ask=True, note=note)
+            continue
+        r = consent_answer(q, p)
+        if r:  # a consent given in a dropdown is listed in the double-check box too
+            add(q, r[0], "consent rule", guess=not r[1] or q["kind"] == "select", note=r[2])
+            continue
+        r = yes_no_rule(q, p)
+        src = "form_answers (Yes/No)"
+        if not r:
+            r, src = skills_rule(q, p), "skills list (profile.yaml)"
+        if r:
+            value, note = r
+            if value:
+                add(q, value, src, guess=True, note=note)  # always in the double-check box
+            else:
+                add(q, None, "left for you", ask=True, note=note)
             continue
         r = phone_rule(q, p)
         if r:

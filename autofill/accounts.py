@@ -79,6 +79,22 @@ def create(con, company, site, host, email, length=20):
     return pw
 
 
+def replace_password(con, host, length=20):
+    """A NEW random password for an existing account (after Forgot Password), saved to Windows Credential Manager in
+    place of the old one, under the same company label. Returns it (memory only, never printed)."""
+    r = find(con, host)
+    if not r:
+        raise ValueError(f"no account recorded for {host}")
+    pw = new_password(length, avoid=_all_passwords(con))
+    kr = _keyring()
+    kr.set_password(label(r["company"], host), r["login_email"], pw)
+    if kr.get_password(label(r["company"], host), r["login_email"]) != pw:
+        raise RuntimeError("Windows Credential Manager did not keep the new password.")
+    budget.SECRETS.add(pw)
+    touch(con, host)
+    return pw
+
+
 def forget(con, host):
     """Remove an account record + its stored password (used when the site never created the account)."""
     r = find(con, host)

@@ -1,0 +1,68 @@
+<!doctype html>
+<!-- A fake Workday "Application Questions" page with Aptiv's exact wording: the other-job-opportunities consent
+     (Yes), the automated assessment tool question (human-only review; an extra "I consent to the automated tool"
+     option must never be picked), a marketing consent (No), an "I certify" box (left for Ali), and the
+     current-employer question as a plain text box (default) or an autocomplete box (#auto: typing shows
+     suggestions that don't match; the typed text must stay). T counts picks, Enter, Submit clicks, certify changes. -->
+<html><head><meta charset="utf-8"><style>
+  .q { margin: 10px 0; } [role=listbox] { border: 1px solid #888; position: absolute; background: #fff; }
+  [role=option] { padding: 2px 8px; cursor: pointer; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 3 of 7 Application Questions 1 of 2</div>
+<div id="page"></div>
+<button id="stray">Submit</button>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {picks: {}, enters: 0, submit: 0, cert: 0, suggestions: 0};
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; }, true);
+const AUTO = location.hash === '#auto';
+const D = [
+  ['otherJobs', 'Do you consent for your data to be further processed for other job opportunities at Aptiv?', ['Yes', 'No']],
+  ['aedt', 'An automated assessment tool (for NYC only use: Automated Employment Decision Tool) is used to assist in the ' +
+     'evaluation of candidates for this position. You have the right to have your application reviewed by a recruiter ' +
+     'only. Your decision regarding this tool will not affect your candidacy in any way. Please, select one of the options:',
+     ['I consent to the automated tool', 'I request the application to be reviewed by recruiter and automated assessment tool.',
+      'I request the application to be reviewed by recruiter only.']],
+  ['marketing', 'Would you like to receive marketing emails about other events and promotions?', ['Yes', 'No']],
+];
+let list = null;
+const closeList = () => { if (list) { list.remove(); list = null; } };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+const EMP = 'Who is your current or most recent employer? (Enter the legal company name)';
+document.getElementById('page').innerHTML =
+  D.map(([id, text]) => `<div class="q" data-automation-id="formField-${id}"><label for="b-${id}">${text}*</label>` +
+    `<button id="b-${id}" type="button" aria-haspopup="listbox" aria-controls="l-${id}">Select One</button></div>`).join('') +
+  `<div class="q" data-automation-id="formField-employer"><label for="emp">${EMP}*</label>` +
+    (AUTO ? '<input type="text" id="emp" role="combobox" aria-autocomplete="list" aria-controls="sugg" aria-expanded="false">' +
+            '<div role="listbox" id="sugg" style="display:none"></div>'
+          : '<textarea id="emp"></textarea>') + '</div>' +
+  `<div class="q" data-automation-id="formField-certify"><input type="checkbox" id="cert">` +
+    `<label for="cert">I certify that the information provided is true and correct.</label></div>`;
+for (const [id, , opts] of D) {
+  const b = document.getElementById('b-' + id);
+  b.onclick = () => { closeList();
+    list = document.createElement('div'); list.setAttribute('role', 'listbox'); list.id = 'l-' + id;
+    for (const o of opts) { const d = document.createElement('div'); d.setAttribute('role', 'option'); d.textContent = o;
+      d.onclick = () => { T.picks[id] = o; b.textContent = o; closeList(); }; list.appendChild(d); }
+    document.body.appendChild(list); };
+}
+if (AUTO) {  // suggestions that don't match what was typed; the typed text stays
+  const emp = document.getElementById('emp'), sugg = document.getElementById('sugg');
+  emp.addEventListener('input', () => {
+    T.suggestions++;
+    sugg.innerHTML = ['Home Depot', 'Homes Unlimited LLC'].map(s => `<div role="option">${s}</div>`).join('');
+    sugg.style.display = 'block'; emp.setAttribute('aria-expanded', 'true');
+  });
+  emp.addEventListener('blur', () => { setTimeout(() => { sugg.style.display = 'none'; }, 100); });
+}
+document.getElementById('cert').addEventListener('change', () => T.cert++);
+document.getElementById('stray').onclick = () => T.submit++;
+document.getElementById('next').onclick = () => {
+  window.SAVED = Object.fromEntries(D.map(([id]) => [id, document.getElementById('b-' + id).textContent]));
+  SAVED.employer = document.getElementById('emp').value;
+  SAVED.cert = document.getElementById('cert').checked;
+  if (Object.values(SAVED).includes('Select One') || !SAVED.employer) return;
+  document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 7 of 7 Review</div>' +
+                            '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

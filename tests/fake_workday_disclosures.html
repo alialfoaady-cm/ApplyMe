@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- A fake Workday "Voluntary Disclosures" page with EVERYTHING GM puts there, so one fix can't undo another:
+     race (checkbox group like GM's ethnicityMulti), gender + veteran status (click dropdowns whose option text
+     arrives late), marketing consent (dropdown: must stay No), application-updates consent (single checkbox: Yes),
+     the terms box (acceptTermsAndAgreements: a long paragraph that MENTIONS race/gender/veteran/disability/eligibility/
+     marketing, then a custom box whose input hides under a square: must be ticked), and an "I certify" box (must be
+     left for Ali). T counts picks, box changes, typed keys, Enter, Space outside boxes, Submit clicks, certify. -->
+<html><head><meta charset="utf-8"><style>
+  .q { margin: 10px 0; } [role=listbox] { border: 1px solid #888; position: absolute; background: #fff; }
+  [role=option] { padding: 2px 8px; min-height: 16px; cursor: pointer; }
+  .row { position: relative; display: flex; gap: 6px; align-items: center; }
+  .tick { position: relative; width: 16px; height: 16px; }
+  .tick input { position: absolute; inset: 0; opacity: 0; margin: 0; }
+  .tick .sq { position: absolute; inset: 0; border: 1px solid #333; pointer-events: none; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 5 of 6 Voluntary Disclosures</div>
+<div id="page"></div>
+<button id="stray">Submit</button>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {picks: {}, boxes: {}, typed: 0, enters: 0, badSpace: 0, submit: 0, cert: 0};
+const isBox = e => e && e.matches && e.matches('input[type=checkbox]');
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter') T.enters++;
+  else if (e.key === ' ' && !isBox(e.target)) T.badSpace++;
+  else if (e.key.length === 1 && e.key !== ' ') T.typed++;
+}, true);
+const RACE = ['American Indian or Alaska Native (United States of America)', 'Asian (United States of America)',
+  'Black or African American (United States of America)', 'Hispanic or Latino (United States of America)',
+  'Native Hawaiian or Other Pacific Islander (United States of America)', 'White (United States of America)',
+  'Two or More Races (United States of America)', 'I do not wish to answer. (United States of America)'];
+const D = [
+  ['gender', 'What is your gender?', ['Male', 'Female', 'Non-binary', "I don't wish to answer"]],
+  ['veteranStatus', 'What is your veteran status?*', ['I am not a protected veteran',
+     'I identify as one or more of the classifications of protected veteran', "I don't wish to answer"]],
+  ['marketing', 'Would you like to receive marketing communications from us about other jobs and events?', ['Yes', 'No']],
+];
+const PARA = 'Terms and Conditions*: Please read carefully. We collect information about race, gender, veteran and ' +
+  'disability status to meet our legal reporting duties; it is never used for marketing and does not affect your ' +
+  'eligibility for employment.';
+let list = null;
+const closeList = () => { if (list) { list.remove(); list = null; } };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+document.getElementById('page').innerHTML =
+  `<div class="q" data-automation-id="formField-ethnicityMulti"><fieldset><legend>Please select your race*</legend>` +
+    RACE.map((o, i) => `<div><input type="checkbox" id="race-${i}"><label for="race-${i}">${o}</label></div>`).join('') +
+  `</fieldset></div>` +
+  D.map(([id, text]) => `<div class="q" data-automation-id="formField-${id}"><label for="btn-${id}">${text}</label>` +
+    `<button id="btn-${id}" type="button" aria-haspopup="listbox" aria-controls="list-${id}">Select One</button></div>`).join('') +
+  `<div class="q" data-automation-id="formField-updates"><div class="row"><input type="checkbox" id="upd">` +
+    `<label for="upd">I agree to receive updates about my application by email</label></div></div>` +
+  `<div class="q" data-automation-id="formField-acceptTermsAndAgreements"><div><b>${PARA}</b></div>` +
+    `<div class="row"><span class="tick"><input type="checkbox" id="terms"><span class="sq"></span></span>` +
+    `<label for="terms">Yes, I have read and consent to the terms and conditions</label></div></div>` +
+  `<div class="q" data-automation-id="formField-certify"><div class="row"><input type="checkbox" id="cert">` +
+    `<label for="cert">I certify that the information I have provided is true and accurate</label></div></div>`;
+for (const [id, , opts] of D) {
+  const b = document.getElementById('btn-' + id);
+  b.onclick = () => { closeList();
+    list = document.createElement('div'); list.setAttribute('role', 'listbox'); list.id = 'list-' + id;
+    const rows = opts.map(o => { const d = document.createElement('div'); d.setAttribute('role', 'option');
+      d.onclick = () => { T.picks[id] = (T.picks[id] || 0) + 1; b.textContent = o; closeList(); };
+      list.appendChild(d); return [d, o]; });
+    document.body.appendChild(list);
+    setTimeout(() => rows.forEach(([d, o]) => d.textContent = o), 600);   // GM: the text arrives a moment later
+  };
+}
+for (const id of ['upd', 'terms']) document.getElementById(id).addEventListener('change', e => T.boxes[id] = e.target.checked);
+RACE.forEach((o, i) => document.getElementById('race-' + i).addEventListener('change', () => T.boxes.race = (T.boxes.race || 0) + 1));
+document.getElementById('cert').addEventListener('change', () => T.cert++);
+document.getElementById('stray').onclick = () => T.submit++;
+document.getElementById('next').onclick = () => {
+  window.SAVED = Object.fromEntries(D.map(([id]) => [id, document.getElementById('btn-' + id).textContent]));
+  SAVED.race = RACE.filter((o, i) => document.getElementById('race-' + i).checked);
+  for (const id of ['upd', 'terms', 'cert']) SAVED[id] = document.getElementById(id).checked;
+  for (const e of document.querySelectorAll('[data-automation-id=errorMessage]')) e.remove();
+  if (!SAVED.terms || SAVED.veteranStatus === 'Select One' || !SAVED.race.length) {
+    document.getElementById('page').insertAdjacentHTML('afterbegin', '<div data-automation-id="errorMessage">Error: required</div>');
+    return;
+  }
+  document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                            '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

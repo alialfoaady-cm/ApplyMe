@@ -1,0 +1,54 @@
+<!doctype html>
+<!-- A fake Workday "Application Questions 2 of 2" page with Aptiv's exact Restricted Party Screening wording as a
+     click dropdown (I acknowledge / I do not acknowledge) or (#box) as a checkbox, as a Yes/No dropdown; a marketing
+     dropdown (must stay No) and an "I certify" box (left for Ali). T counts picks, box changes, Enter, Submit. -->
+<html><head><meta charset="utf-8"><style>
+  .q { margin: 10px 0; } [role=listbox] { border: 1px solid #888; position: absolute; background: #fff; }
+  [role=option] { padding: 2px 8px; cursor: pointer; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 4 of 7 Application Questions 2 of 2</div>
+<div id="page"></div>
+<button id="stray">Submit</button>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {picks: {}, rpsBox: 0, cert: 0, enters: 0, submit: 0};
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; }, true);
+const RPS = 'Restricted Party Screening Aptiv/Windriver will be conducting restricted party screening as required by law ' +
+  'and company policy for this position. I understand my application information will be checked against government ' +
+  'watchlists and sanctions databases, and that this screening is mandatory for consideration. I confirm my application ' +
+  'information is accurate and acknowledge that screening results may affect my employment eligibility.';
+const BOX = location.hash === '#box';  // the same wording as a CHECKBOX (instead of the dropdown)
+const D = [
+  ...(BOX ? [] : [['rpsAck', RPS, ['I acknowledge', 'I do not acknowledge']]]),
+  ['rpsYesNo', 'Do you consent to restricted party screening and sanctions screening of your application?', ['Yes', 'No']],
+  ['marketing', 'Would you like to receive marketing emails about other events and promotions?', ['Yes', 'No']],
+];
+let list = null;
+const closeList = () => { if (list) { list.remove(); list = null; } };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+document.getElementById('page').innerHTML =
+  D.map(([id, text]) => `<div class="q" data-automation-id="formField-${id}"><label for="b-${id}">${text}*</label>` +
+    `<button id="b-${id}" type="button" aria-haspopup="listbox" aria-controls="l-${id}">Select One</button></div>`).join('') +
+  (BOX ? `<div class="q" data-automation-id="formField-rpsBox"><input type="checkbox" id="rps"><label for="rps">${RPS}</label></div>` : '') +
+  `<div class="q" data-automation-id="formField-certify"><input type="checkbox" id="cert">` +
+    `<label for="cert">I certify that the information provided is true and correct.</label></div>`;
+for (const [id, , opts] of D) {
+  const b = document.getElementById('b-' + id);
+  b.onclick = () => { closeList();
+    list = document.createElement('div'); list.setAttribute('role', 'listbox'); list.id = 'l-' + id;
+    for (const o of opts) { const d = document.createElement('div'); d.setAttribute('role', 'option'); d.textContent = o;
+      d.onclick = () => { T.picks[id] = o; b.textContent = o; closeList(); }; list.appendChild(d); }
+    document.body.appendChild(list); };
+}
+if (BOX) document.getElementById('rps').addEventListener('change', () => T.rpsBox++);
+document.getElementById('cert').addEventListener('change', () => T.cert++);
+document.getElementById('stray').onclick = () => T.submit++;
+document.getElementById('next').onclick = () => {
+  window.SAVED = Object.fromEntries(D.map(([id]) => [id, document.getElementById('b-' + id).textContent]));
+  SAVED.rpsBox = BOX ? document.getElementById('rps').checked : null;
+  SAVED.cert = document.getElementById('cert').checked;
+  if (Object.values(SAVED).includes('Select One')) return;
+  document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 7 of 7 Review</div>' +
+                            '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

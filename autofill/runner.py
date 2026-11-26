@@ -262,7 +262,8 @@ def rank_profile(here):
 
 
 # ------------------------------------------------------------------ the command
-def open_roles(con, cfg, here, n, dry_run=False, refill=False, include_unsupported=False, only_id=None, watch=False):
+def open_roles(con, cfg, here, n, dry_run=False, refill=False, include_unsupported=False, only_id=None, watch=False,
+               auto_advance=False):
     chosen, skipped = pick_roles(con, cfg, n, refill or dry_run, include_unsupported, only_id)
     if skipped:
         print(f"Skipped {len(skipped)} higher-ranked role(s) on sites autofill doesn't support yet:")
@@ -302,7 +303,7 @@ def open_roles(con, cfg, here, n, dry_run=False, refill=False, include_unsupport
                     answers, notes, cost, review = workday.fill_role(
                         con, cfg, here, page, posting, rank_profile(here),
                         (lambda q, t: None) if dry_run else make_ask(f"#{posting['id']} {posting['company_name'][:20]}"),
-                        wait_for_ali, rp, dry_run=dry_run, watch=watch,
+                        wait_for_ali, rp, dry_run=dry_run, watch=watch, auto_advance=auto_advance,
                         debug_path=reports / f"wd_debug_{posting['id']}.jsonl")
                 else:
                     answers, notes, cost = fill_role(con, cfg, here, page, posting, site, dry_run)

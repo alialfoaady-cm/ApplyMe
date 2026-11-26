@@ -18,7 +18,8 @@ P = yaml.safe_load(open(HERE / "profile.example.yaml", encoding="utf-8"))  # fak
 POSTING = {"id": 9, "company_id": 1, "company_name": "Fake Co", "fit_note": ""}
 
 
-def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=None, debug_path=None):
+def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=None, debug_path=None, claude=None,
+        auto=False):
     """Run fill_pages on the fake page. Returns (answers, notes, review, T counters, pills, pauses, stdout, asked)
     plus, with read_js, what that script read from the page at the end."""
     P_ = profile or P
@@ -33,7 +34,7 @@ def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=N
     def claude_blocked(*a, **k):
         raise AssertionError("Claude must not be called for these fields")
     with sync_playwright() as pw, mock.patch("rank.load_profile", return_value=P_), \
-            mock.patch.object(engine, "claude_answers", side_effect=claude_blocked), redirect_stdout(out):
+            mock.patch.object(engine, "claude_answers", side_effect=claude or claude_blocked), redirect_stdout(out):
         b = pw.chromium.launch(channel="chrome", headless=True)
         page = b.new_page()
         page.goto(url)
@@ -44,7 +45,7 @@ def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=N
         answers, cost, review = workday.fill_pages(
             con, {}, HERE, page, POSTING, P_, lambda q, t: asked.append(q["label"]),
             lambda m: pauses.append(m) or (waits.pop(0) if waits else False), HERE / "resume.pdf",
-            entries, notes, debug_path=debug_path)
+            entries, notes, debug_path=debug_path, auto_advance=auto)
         T = page.evaluate("window.T || null")
         pills = page.evaluate("[...document.querySelectorAll('[data-automation-id=selectedItem]')].map(e => e.textContent)")
         extra = page.evaluate(read_js) if read_js else None

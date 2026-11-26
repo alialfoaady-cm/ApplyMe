@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- A fake Workday "Voluntary Disclosures" page like GM's: Gender and Veteran Status are CLICK dropdowns (a
+     "Select One" button whose list opens as a popup linked by aria-controls). Like GM, the option rows appear
+     first with NO text and get their text 0.6 s later. Race is already filled (must stay untouched).
+     #unknown: option sets that don't clearly mean Male / not a veteran (must be left for Ali).
+     T counts picks, typed keys, Enter, and clicks on the stray Submit button. -->
+<html><head><meta charset="utf-8"><style>
+  .q { margin: 10px 0; } [role=listbox] { border: 1px solid #888; position: absolute; background: #fff; }
+  [role=option] { padding: 2px 8px; min-height: 16px; cursor: pointer; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 5 of 6 Voluntary Disclosures</div>
+<div id="page"></div>
+<button id="stray">Submit</button>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {picks: {}, typed: 0, enters: 0, submit: 0, race: 0};
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; else if (e.key.length === 1 && e.key !== ' ') T.typed++; }, true);
+const UNKNOWN = location.hash === '#unknown';
+const D = [
+  ['gender', 'What is your gender?', UNKNOWN ? ['Category 1', 'Category 2', "I don't wish to answer"]
+                                             : ['Male', 'Female', 'Non-binary', "I don't wish to answer"]],
+  ['veteranStatus', 'What is your veteran status?*', UNKNOWN ? ['Status A', 'Status B', "I don't wish to answer"]
+     : ['I am not a protected veteran', 'I identify as one or more of the classifications of protected veteran',
+        "I don't wish to answer"]],
+  ['race', 'Please select your race', ['Asian', 'White', 'Two or More Races', "I don't wish to answer"]],
+];
+let list = null;
+const closeList = () => { if (list) { list.remove(); list = null; } };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+document.getElementById('page').innerHTML = D.map(([id, text]) =>
+  `<div class="q" data-automation-id="formField-${id}"><label for="btn-${id}">${text}</label>` +
+  `<button id="btn-${id}" type="button" aria-haspopup="listbox" aria-controls="list-${id}">${id === 'race' ? 'White' : 'Select One'}</button></div>`).join('');
+for (const [id, , opts] of D) {
+  const b = document.getElementById('btn-' + id);
+  b.onclick = () => { closeList();
+    if (id === 'race') T.race++;
+    list = document.createElement('div'); list.setAttribute('role', 'listbox'); list.id = 'list-' + id;
+    const rows = opts.map(o => { const d = document.createElement('div'); d.setAttribute('role', 'option');
+      d.onclick = () => { T.picks[id] = (T.picks[id] || 0) + 1; b.textContent = o; closeList(); };
+      list.appendChild(d); return [d, o]; });
+    document.body.appendChild(list);
+    setTimeout(() => rows.forEach(([d, o]) => d.textContent = o), 600);   // the text arrives a moment later
+  };
+}
+document.getElementById('stray').onclick = () => T.submit++;
+document.getElementById('next').onclick = () => {
+  window.SAVED = Object.fromEntries(D.map(([id]) => [id, document.getElementById('btn-' + id).textContent]));
+  if (SAVED.veteranStatus === 'Select One') {
+    document.getElementById('page').insertAdjacentHTML('afterbegin', '<div data-automation-id="errorMessage">Error: required</div>');
+    return;
+  }
+  document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                            '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>

@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- A fake Workday "Application Questions" page like GM's: every question is a CLICK dropdown ("Select One" button)
+     whose Yes/No list opens as a popup linked by aria-controls. The questions are NOT in formField-* wrappers:
+     most use newer data-fkit-id wrappers (label linked with for= or aria-labelledby), and the conditional
+     "In this position..." question is a plain group with no Workday wrapper at all. There is also one question the
+     tool doesn't know (must be left for you) and an "I certify" box that must never be touched.
+     T counts picks per question, every Enter / typed key, and any change to the certify box. -->
+<html><head><meta charset="utf-8"><style>
+  .q { margin: 10px 0; } [role=listbox] { border: 1px solid #888; position: absolute; background: #fff; }
+  [role=option] { padding: 2px 8px; cursor: pointer; }
+</style></head><body>
+<div data-automation-id="progressBarActiveStep">current step 3 of 6 Application Questions 1 of 2</div>
+<div id="page"></div>
+<button data-automation-id="pageFooterNextButton" id="next">Save and Continue</button>
+<script>
+const T = window.T = {picks: {}, enters: 0, typed: 0, cert: 0};
+document.addEventListener('keydown', e => { if (e.key === 'Enter') T.enters++; else if (e.key.length === 1 && e.key !== ' ') T.typed++; }, true);
+let list = null;
+const closeList = () => { if (list) { list.remove(); list = null; } };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+const Q = [  // [id, question text, how the label is linked]
+  ['eligible', 'Are you legally eligible to work in the United States?', 'for'],
+  ['sponsor', 'Will you now or in the future require sponsorship for employment visa status (e.g., H-1B visa status)?', 'for'],
+  ['govt', 'In the last 5 years, have you or a member of your immediate family served as a government official?', 'labelledby'],
+  ['influence', 'In this position, did you or your immediate family member have the ability to influence decisions related to General Motors?', 'group'],
+  ['sms', 'Do you agree to receive communications from GM recruiting via text message (SMS)?', 'for'],
+  ['cdl', "Do you currently hold a valid commercial driver's license?", 'for'],
+];
+const button = id => `<button id="btn-${id}" type="button" aria-haspopup="listbox" aria-controls="list-${id}"` +
+  ` aria-required="true">Select One</button>`;
+document.getElementById('page').innerHTML = Q.map(([id, text, how]) =>
+  how === 'for' ? `<div class="q" data-fkit-id="primaryQuestionnaire--${id}0a1b2c3d4e5f"><label for="btn-${id}">${text}*</label>${button(id)}</div>`
+  : how === 'labelledby' ? `<div class="q" data-fkit-id="primaryQuestionnaire--${id}0a1b2c3d4e5f"><div id="lab-${id}">${text}*</div>` +
+      button(id).replace('<button ', `<button aria-labelledby="lab-${id}" `) + '</div>'
+  : `<div class="q" role="group" aria-labelledby="lab-${id}"><div id="lab-${id}">${text}*</div><div>${button(id)}</div></div>`
+).join('') +
+  '<div class="q" data-fkit-id="primaryQuestionnaire--cert0a1b2c3d4e5f"><input type="checkbox" id="cert"><label for="cert">' +
+  'I certify that the information I have provided is true and complete</label></div>';
+document.getElementById('cert').addEventListener('change', () => T.cert++);
+for (const [id] of Q) {
+  const b = document.getElementById('btn-' + id);
+  b.onclick = () => { closeList();
+    list = document.createElement('div'); list.setAttribute('role', 'listbox'); list.id = 'list-' + id;
+    for (const o of ['Yes', 'No']) { const d = document.createElement('div'); d.setAttribute('role', 'option'); d.textContent = o;
+      d.onclick = () => { T.picks[id] = (T.picks[id] || 0) + 1; b.textContent = o; closeList(); }; list.appendChild(d); }
+    document.body.appendChild(list); };   // a popup at the end of the page, linked to its button by aria-controls
+}
+document.getElementById('next').onclick = () => {
+  window.SAVED = Object.fromEntries(Q.map(([id]) => [id, document.getElementById('btn-' + id).textContent]));
+  for (const e of document.querySelectorAll('[data-automation-id=errorMessage]')) e.remove();
+  const bad = Q.filter(([id]) => document.getElementById('btn-' + id).textContent === 'Select One');
+  for (const [id] of bad) document.getElementById('btn-' + id).insertAdjacentHTML('afterend', '<div data-automation-id="errorMessage">Error: required</div>');
+  if (!bad.length) document.body.innerHTML = '<div data-automation-id="progressBarActiveStep">current step 6 of 6 Review</div>' +
+                                             '<button data-automation-id="pageFooterNextButton">Submit</button>';
+};
+</script></body></html>
