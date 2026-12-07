@@ -11,9 +11,10 @@ import json
 from datetime import date
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from autofill import accounts, browser, engine, gmail, guard, resume_entries
+from autofill import accounts, browser, engine, gmail, guard, resume_entries, snapshots
 from autofill.guard import GuardError, safe_click
 from playwright.sync_api import TimeoutError as PWTimeout
 
@@ -1673,6 +1674,7 @@ def fill_role(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pat
     page.set_default_timeout(STEP_TIMEOUT_MS)  # every click/type/wait: 10 s at most (loading the job page: 60 s)
     page.goto(posting["url"], wait_until="domcontentloaded", timeout=60000)
     if not _wait_cloudflare(page, posting, wait_for_ali):
+        _snapshot(page, posting, here, "job page", "security check / CAPTCHA", None, debug_path)
         return [], ["skipped: security check"], 0.0, False
     page.wait_for_timeout(2500)
     cookie = page.locator(f'{AID("legalNoticeAcceptButton")}:visible')
@@ -1681,8 +1683,11 @@ def fill_role(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pat
     ok, n, _resumed = open_application(page, debug_path)  # Apply / Start / Continue Your Application -> Manually
     notes += n
     if not ok:
+        _snapshot(page, posting, here, "job page", (n[-1] if n else "could not open the application"), None,
+                  debug_path)
         return [], notes, 0.0, False
     if not _wait_cloudflare(page, posting, wait_for_ali):
+        _snapshot(page, posting, here, "sign-in", "security check / CAPTCHA", None, debug_path)
         return [], ["skipped: security check"], 0.0, False
     if dry_run:
         return [], ["dry run: stopped at the sign-in step"], 0.0, False
@@ -1691,6 +1696,8 @@ def fill_role(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pat
     notes += n
     if not ok:
         notes.append(f"not signed in: finish signing in, then run: python applyme.py open 1 --id {posting['id']}")
+        _snapshot(page, posting, here, "sign-in", "sign-in problem: " + (n[-1] if n else "not signed in"), None,
+                  debug_path)
         return [], notes, cost, False
     entries, problems, c = resume_entries.get(con, cfg, here)
     cost += c
@@ -1749,6 +1756,65 @@ def _page_state(page, mem, title):
                                    str(a.get("note") or "").startswith("signature")):
             certify.append(label)
     return missing, certify
+
+
+def _debug_tail(debug_path, title, n=snapshots.TAIL):
+    """The last n debug lines for this page: from the start of its latest pass (step == title, round 1)."""
+    try:
+        lines = Path(debug_path).read_text(encoding="utf-8").splitlines(True) if debug_path else []
+    except OSError:
+        return []
+    start = 0
+    for i, line in enumerate(lines):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("step") == title and r.get("round") == 1:
+            start = i
+    return lines[start:][-n:]
+
+
+def _expected(a):
+    """What ApplyMe expected for a field it left for Ali, in words (never the value)."""
+    note = str(a.get("note") or "")
+    if "(wanted" in note or a.get("problem"):
+        return "the answer ApplyMe chose (value not shown) to be filled in and to stay"
+    if a.get("source") and a["source"] != "left for you":
+        return f"an answer from: {a['source']}"
+    return "an answer from your profile.yaml / form_answers rules (none matched)"
+
+
+def _snapshot(page, posting, here, title, reason, mem=None, debug_path=None):
+    """Save a failure snapshot for this stop and (re)write TASK_DRAFT.md. Labels, control types, debug lines and
+    reasons only: never field values. Never fails the run."""
+    try:
+        try:
+            qs = page.evaluate(READ_JS)
+        except Exception:
+            qs = []
+        fields = [{"label": _short(q["label"] or q.get("box_label") or "", 160), "field_id": q["aid"],
+                   "control": q["kind"], "required": bool(q["required"]), "filled": bool(q["has_value"])} for q in qs]
+        left, failed = [], []
+        if mem and mem.get("decided"):
+            keys = set(mem.get("page_keys", {}).get(title, []))
+            for k, a in mem["decided"].items():
+                if a.get("ask") and (not keys or k in keys):
+                    label = _short(str(a.get("label") or k).split(": ", 1)[-1], 80)
+                    why = _safe_reason(a, mem.get("p"))
+                    left.append(f"left for you: '{label}' ({why})")
+                    failed.append({"label": label, "kind": a.get("kind"), "expected": _expected(a), "reason": why})
+        folder = snapshots.save(here, posting["id"], title, reason, page, fields, _debug_tail(debug_path, title),
+                                left, debug_path)
+        items = mem.setdefault("snap_items", []) if mem is not None else []
+        items.append({"page": title, "folder": folder.name, "reason": reason, "fields": failed})
+        draft = snapshots.write_draft(here, posting, items)
+        print(f"   snapshot saved: {folder}")
+        print(f"   fix draft written: {draft}  (read it; nothing was changed or run)")
+        return folder
+    except Exception as e:
+        print(f"   (the failure snapshot could not be saved: {type(e).__name__})")
+        return None
 
 
 def _refill(page, mem, resume_path, notes):
@@ -1819,6 +1885,20 @@ def _print_full_summary(mem, why):
 
 def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_path, entries, notes, watch=False,
                debug_path=None, relogin=None, auto_advance=False):
+    """Page after page until the Review page (see _fill_pages). If the run stops before Review, a failure
+    snapshot is saved under reports/snapshots and TASK_DRAFT.md is written (no code is ever changed)."""
+    mem = {}
+    answers, cost, review = _fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_path, entries,
+                                        notes, watch, debug_path, relogin, auto_advance, mem)
+    if not review and not mem.get("snapped_stop"):
+        reason = next((x for x in reversed(notes) if not x.startswith("continued your draft")), "") or \
+            "stopped before the Review page"
+        _snapshot(page, posting, here, step_title(page) or "page", reason, mem, debug_path)
+    return answers, cost, review
+
+
+def _fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_path, entries, notes, watch=False,
+                debug_path=None, relogin=None, auto_advance=False, mem=None):
     """Page after page until the Review page. Returns (answers, cost, reached_review).
 
     Per page: pass 1 and 2 fill (each pass re-reads the page up to 3 times, for fields that appear late), then
@@ -1831,18 +1911,21 @@ def fill_pages(con, cfg, here, page, posting, p, ask_fn, wait_for_ali, resume_pa
     Enter (wait_for_ali -> True) = "I handled it, carry on"; s = stop. A full summary of all pages is printed at
     the stop."""
     page.set_default_timeout(STEP_TIMEOUT_MS)  # no click/type/wait can hang the run
-    mem = {"tries": {}, "actions": {}, "gave_up": set(), "decided": {}, "options": {}, "added": set(),
-           "prefilled": {}, "uploaded": set(), "p": p, "debug": debug_path, "page_keys": {}, "page_order": []}
+    mem = {} if mem is None else mem
+    mem.update({"tries": {}, "actions": {}, "gave_up": set(), "decided": {}, "options": {}, "added": set(),
+                "prefilled": {}, "uploaded": set(), "p": p, "debug": debug_path, "page_keys": {}, "page_order": []})
     entries = dict(entries, education=one_education(entries, p))  # one education entry: your college
     cost, passes, relogins, first = 0.0, {}, 0, True
     tag = f"#{posting['id']}"
     moved_from = None  # auto-advance: the page Save and Continue just left (same page again = a loop)
 
     def stop_for_ali(why, ask):
-        """auto-advance: print why and wait. True = Ali handled it and ApplyMe carries on."""
+        """auto-advance: print why, save a failure snapshot, and wait. True = Ali handled it and ApplyMe carries on."""
         print(f"\n   AUTO-ADVANCE PAUSED: {why}")
+        _snapshot(page, posting, here, step_title(page) or "page", why, mem, debug_path)
         if wait_for_ali(f"{tag}: {ask} Press Enter to carry on, or type s to stop here."):
             return True
+        mem["snapped_stop"] = True
         notes.append(f"stopped: {why}")
         _print_full_summary(mem, why)
         return False

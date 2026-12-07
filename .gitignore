@@ -17,3 +17,7 @@ resume_source.docx
 .claude/settings.local.json
 accounts_export*.csv
 *.db-journal
+
+# Failure snapshots (screenshots of your forms) and ApplyMe's fix drafts: never committed
+reports/snapshots/
+TASK_DRAFT.md

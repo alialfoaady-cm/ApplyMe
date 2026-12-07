@@ -19,7 +19,7 @@ POSTING = {"id": 9, "company_id": 1, "company_name": "Fake Co", "fit_note": ""}
 
 
 def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=None, debug_path=None, claude=None,
-        auto=False):
+        auto=False, snap_root=None):
     """Run fill_pages on the fake page. Returns (answers, notes, review, T counters, pills, pauses, stdout, asked)
     plus, with read_js, what that script read from the page at the end."""
     P_ = profile or P
@@ -33,7 +33,11 @@ def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=N
 
     def claude_blocked(*a, **k):
         raise AssertionError("Claude must not be called for these fields")
-    with sync_playwright() as pw, mock.patch("rank.load_profile", return_value=P_), \
+    import tempfile
+    from autofill import snapshots
+    snap_tmp = None if snap_root else tempfile.TemporaryDirectory()  # snapshots never land in the real reports/
+    root = Path(snap_root or snap_tmp.name)
+    with sync_playwright() as pw, mock.patch("rank.load_profile", return_value=P_),             mock.patch.object(snapshots, "base", lambda here: (root / "reports" / "snapshots", root / "TASK_DRAFT.md")), \
             mock.patch.object(engine, "claude_answers", side_effect=claude or claude_blocked), redirect_stdout(out):
         b = pw.chromium.launch(channel="chrome", headless=True)
         page = b.new_page()
@@ -50,6 +54,8 @@ def run(url, wait_answers=(), entries=None, profile=None, read_js=None, before=N
         pills = page.evaluate("[...document.querySelectorAll('[data-automation-id=selectedItem]')].map(e => e.textContent)")
         extra = page.evaluate(read_js) if read_js else None
         b.close()
+    if snap_tmp:
+        snap_tmp.cleanup()
     res = (answers, notes, review, T, pills, pauses, out.getvalue(), asked)
     return res + (extra,) if read_js else res
 
